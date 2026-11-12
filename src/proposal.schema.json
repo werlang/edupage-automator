@@ -1,0 +1,115 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Proposal",
+  "description": "Normalized TrocaAula 'Proposta de Mudança'. One entry per changed card; each entry = original slot snapshot + list of diffs. Mirrors TrocaAula ChangesManager diff types (time, professor, classroom, group) plus removed/split.",
+  "type": "object",
+  "required": ["source", "solicitante", "status", "entries"],
+  "properties": {
+    "source": { "type": "string", "enum": ["email", "trocaaula-api"] },
+    "proposalId": { "type": ["string", "null"], "description": "TrocaAula public_id when known." },
+    "proposalDate": { "type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "TrocaAula week the change was made against. Not an effective date." },
+    "solicitante": { "type": ["string", "null"] },
+    "status": { "type": "string" },
+    "reviewFlow": { "type": ["string", "null"], "enum": ["professor", "coordinator_bypass", "coordinator_approver", null] },
+    "warning": { "type": "string" },
+    "entries": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/entry" } }
+  },
+  "definitions": {
+    "day": { "type": "string", "enum": ["SEG", "TER", "QUA", "QUI", "SEX"] },
+    "hhmm": { "type": "string", "pattern": "^\\d{2}:\\d{2}$" },
+    "slot": {
+      "type": "object",
+      "required": ["day", "start", "end"],
+      "properties": {
+        "day": { "$ref": "#/definitions/day" },
+        "start": { "$ref": "#/definitions/hhmm" },
+        "end": { "$ref": "#/definitions/hhmm" }
+      },
+      "additionalProperties": false
+    },
+    "names": { "type": "array", "items": { "type": "string" } },
+    "entry": {
+      "type": "object",
+      "required": ["kind", "subject", "class", "group", "original", "changes"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["modified", "removed", "split-root", "split-child", "snapshot"],
+          "description": "modified = diffs on existing card; removed = card cancelled; split-root/split-child = duration or Grupo 1/2 split; snapshot = no originalState, current state only (blocks execution)."
+        },
+        "cardId": { "type": ["string", "null"], "description": "EduPage card id from TrocaAula (API source only; may be synthetic)." },
+        "parentCardId": { "type": ["string", "null"] },
+        "subject": { "type": "string" },
+        "subjectCode": { "type": ["string", "null"] },
+        "class": { "type": "string" },
+        "group": { "type": ["string", "null"], "description": "Group of the ORIGINAL card, e.g. 'Grupo 1'." },
+        "original": {
+          "type": ["object", "null"],
+          "description": "Pre-change card state. Locates the EduPage card. null only for split-child.",
+          "required": ["slot"],
+          "properties": {
+            "slot": { "$ref": "#/definitions/slot" },
+            "professors": { "$ref": "#/definitions/names" },
+            "classrooms": { "$ref": "#/definitions/names" }
+          }
+        },
+        "changes": { "type": "array", "items": { "$ref": "#/definitions/change" } }
+      }
+    },
+    "change": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "from", "to"],
+          "properties": {
+            "type": { "const": "time" },
+            "from": { "$ref": "#/definitions/slot" },
+            "to": { "$ref": "#/definitions/slot" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "from", "to"],
+          "description": "Duration split: original slot becomes several parts (root keeps first part, children get the rest).",
+          "properties": {
+            "type": { "const": "time-split" },
+            "from": { "$ref": "#/definitions/slot" },
+            "to": { "type": "array", "minItems": 2, "items": { "$ref": "#/definitions/slot" } }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "to"],
+          "description": "Slot of a new split-child card.",
+          "properties": {
+            "type": { "const": "time-add" },
+            "to": { "$ref": "#/definitions/slot" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "removed", "added"],
+          "properties": {
+            "type": { "enum": ["professor", "classroom"] },
+            "removed": { "$ref": "#/definitions/names" },
+            "added": { "$ref": "#/definitions/names" }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["type", "from", "to"],
+          "properties": {
+            "type": { "const": "group" },
+            "from": { "type": ["string", "null"] },
+            "to": { "type": ["string", "null"] }
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}
