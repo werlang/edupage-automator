@@ -37,7 +37,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0.4';
+  const VERSION = '1.0.5';
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   const CONFIG = {
     testSubjectName: 'aaaa',
@@ -416,7 +416,9 @@
       docId: payload && payload.__args ? String(payload.__args[1]) : null,
       op: (desc && desc.op) || null,
       table: (desc && desc.data && desc.data.table) || null,
-      rows: (desc && desc.data && desc.data.rows) || null,
+      // `remove` carries `data.ids` (as the EduPage UI sends it); normalize to [{id}] for matching.
+      rows: (desc && desc.data && (desc.data.rows ||
+        (Array.isArray(desc.data.ids) ? desc.data.ids.map(function (id) { return { id: id }; }) : null))) || null,
       needed: (desc && desc.needed_part) || null,
       payload: payload,
       response: json
@@ -873,10 +875,10 @@
         blockedReason: 'Sem sujeito descartavel para apagar.',
         desc: function (ctx) {
           if (!ctx.testSubject) return null;
-          return { op: 'delete', data: { table: 'subjects', rows: [{ id: ctx.testSubject.id }] } };
+          return { op: 'remove', data: { table: 'subjects', ids: [ctx.testSubject.id] } };
         },
         match: function (call) {
-          return call.op === 'delete' && call.table === 'subjects' &&
+          return call.op === 'remove' && call.table === 'subjects' &&
             Array.isArray(call.rows) && S.testSubject &&
             call.rows.some(function (r) { return r.id === S.testSubject.id; });
         },
@@ -1147,9 +1149,9 @@
         blockedReason: 'Rode S12 primeiro.',
         docId: function () { return S.sandboxDocId; },
         desc: function () {
-          return S.sandboxCard ? { op: 'delete', data: { table: 'cards', rows: [{ id: S.sandboxCard }] } } : null;
+          return S.sandboxCard ? { op: 'remove', data: { table: 'cards', ids: [S.sandboxCard] } } : null;
         },
-        match: function (call) { return call.op === 'delete' && call.table === 'cards'; },
+        match: function (call) { return call.op === 'remove' && call.table === 'cards'; },
         verify: async function (ctx, call) {
           const rows = await fetchRows('cards', CARD_FIELDS, ctx.sandboxDocId);
           const still = rows.find(function (c) { return c.id === S.sandboxCard; });
@@ -1237,9 +1239,9 @@
         blockedReason: 'Rode S14 primeiro.',
         docId: function () { return S.sandboxDocId; },
         desc: function () {
-          return S.sandboxLesson ? { op: 'delete', data: { table: 'lessons', rows: [{ id: S.sandboxLesson }] } } : null;
+          return S.sandboxLesson ? { op: 'remove', data: { table: 'lessons', ids: [S.sandboxLesson] } } : null;
         },
-        match: function (call) { return call.op === 'delete' && call.table === 'lessons'; },
+        match: function (call) { return call.op === 'remove' && call.table === 'lessons'; },
         verify: async function (ctx, call) {
           const lessons = await fetchRows('lessons', LESSON_FIELDS, ctx.sandboxDocId);
           const still = lessons.find(function (l) { return l.id === S.sandboxLesson; });
@@ -1454,7 +1456,7 @@
       for (let j = 0; j < item.ids.length; j += 1) {
         let err = null;
         try {
-          const call = await sendProbe({ op: 'delete', data: { table: item.table, rows: [{ id: item.ids[j] }] } },
+          const call = await sendProbe({ op: 'remove', data: { table: item.table, ids: [item.ids[j]] } },
             item.docId || S.ttgpid);
           err = apiError(call.json);
         } catch (e) {
