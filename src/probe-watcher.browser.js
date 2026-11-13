@@ -37,7 +37,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.4';
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   const CONFIG = {
     testSubjectName: 'aaaa',
@@ -48,6 +48,138 @@
     targetPeriod: '14',
     maxLog: 200
   };
+
+  const PLAIN = {
+    S0: {
+      title: 'Ler o horário atual',
+      action: 'Aguarde alguns segundos. A leitura começa sozinha.',
+      what: 'Vou baixar a lista de disciplinas, professores, turmas, aulas e cartões. Isso NÃO altera nada.',
+      good: 'Aparece um resumo com a quantidade de itens.',
+      bad: 'Se aparecer erro, copie a mensagem e me envie.'
+    },
+    S1: {
+      title: 'Comparar com outro horário (opcional)',
+      action: 'Se você tiver outro horário, abra "Outros horários", cole o número e clique em "Ler agora". Se não tiver, clique em "Pular este teste".',
+      what: 'Vou ler as disciplinas de outro horário e comparar com o atual. Serve para saber se as disciplinas são as mesmas em todos os horários.',
+      good: 'Aparece "compartilhado" ou "separado".',
+      bad: 'Sem outro horário, pule. Os outros testes continuam funcionando.'
+    },
+    S2: {
+      title: 'Testar: mudar só o nome de uma disciplina',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou renomear a disciplina de teste "aaaa" mandando só o nome. Depois releio para ver se a abreviação e a cor continuaram.',
+      good: 'Se continuarem, o EduPage aceita mudanças parciais.',
+      bad: 'Se sumirem, precisamos mandar a disciplina inteira em toda mudança. O botão "Desfazer" aparece.'
+    },
+    S3: {
+      title: 'Testar: repetir a abreviação de uma disciplina',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou criar outra disciplina com a mesma abreviação "a" e ver se o EduPage deixa.',
+      good: 'Se deixar, a abreviação não serve sozinha para identificar uma disciplina.',
+      bad: 'Se recusar, melhor: significa que a abreviação é única.'
+    },
+    S4: {
+      title: 'Testar: mudar só a sala de uma aula',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou reenviar o cartão da aula de ECA-6AN com a mesma sala, sem mandar dia nem horário. Depois releio para ver se o resto continua.',
+      good: 'Se continuar, mudanças parciais de aula funcionam.',
+      bad: 'Se sumir, precisamos mandar o cartão inteiro. O botão "Desfazer" aparece.'
+    },
+    S5: {
+      title: 'Testar: apagar a disciplina de teste',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou apagar a disciplina "aaaa" que criamos para teste. Ela não é usada em nenhuma aula.',
+      good: 'Ela some da lista. Isso também limpa o teste.',
+      bad: 'Se não sumir, me avise.'
+    },
+    S6: {
+      title: 'Testar: criar duas disciplinas de uma vez',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou pedir duas disciplinas na mesma chamada e ver se o EduPage cria as duas e devolve os números na ordem.',
+      good: 'As duas aparecem e depois eu apago.',
+      bad: 'Se criar só uma, precisamos mandar uma por vez.'
+    },
+    S7: {
+      title: 'Testar: criar uma sala',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou criar uma sala chamada "Sala Probe" e ler o que o EduPage preenche sozinho.',
+      good: 'A sala aparece e depois eu apago.',
+      bad: 'Se não criar, me avise.'
+    },
+    S8: {
+      title: 'Testar: criar uma turma',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou criar uma turma vazia e ver se o EduPage cria sozinho os grupos (Turma completa, Grupo 1, Grupo 2) e as divisões.',
+      good: 'Se criar, uma turma é uma operação só. Se não, precisamos criar os grupos junto.',
+      bad: 'A turma de teste é apagada depois.'
+    },
+    S9: {
+      title: 'Criar professor: NÃO fazer',
+      action: 'Nada. Apenas leia e clique em "Pular este teste".',
+      what: 'Criar professor por aqui gera um professor sem conta no EduPage: ele não faz login nem recebe substituição. Professor de verdade é criado no admin do EduPage.',
+      good: '—',
+      bad: '—'
+    },
+    S10: {
+      title: 'Ler o horário de teste',
+      action: 'Abra "Outros horários", cole o número do horário de teste e clique em "Ler agora".',
+      what: 'Vou baixar os dados do horário duplicado. É nele que vamos criar e apagar aulas sem risco.',
+      good: 'Aparece um resumo.',
+      bad: 'Se não tiver um horário duplicado, pule os testes de aula.'
+    },
+    S11: {
+      title: 'Testar: atualizar uma aula',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou reenviar uma aula do horário de teste mandando só os professores. Depois releio para ver se disciplina, turma e duração continuaram.',
+      good: 'Se continuarem, atualização parcial de aula funciona.',
+      bad: 'Se sumirem, precisamos mandar a aula inteira. O botão "Desfazer" aparece.'
+    },
+    S12: {
+      title: 'Testar: criar um cartão de aula',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou criar um cartão solto no horário de teste e ver se o EduPage devolve o número dele.',
+      good: 'O cartão é criado e depois apagado.',
+      bad: 'Se não criar, me avise.'
+    },
+    S13: {
+      title: 'Testar: apagar o cartão',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou apagar o cartão que acabamos de criar.',
+      good: 'Ele some.',
+      bad: 'Se não sumir, me avise.'
+    },
+    S14: {
+      title: 'Testar: criar uma aula',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou criar uma aula mínima no horário de teste e ver se o EduPage cria o cartão junto.',
+      good: 'A aula aparece e depois é apagada.',
+      bad: 'Se não criar, me avise.'
+    },
+    S15: {
+      title: 'Testar: apagar a aula',
+      action: 'Clique em "Executar este teste" e confirme.',
+      what: 'Vou apagar a aula criada e ver se o EduPage deixa ou bloqueia por causa do cartão.',
+      good: 'A aula some.',
+      bad: 'Se bloquear, precisamos apagar o cartão primeiro.'
+    }
+  };
+
+  /** Technical conclusion -> short plain-Portuguese result. */
+  function plainConclusion(text) {
+    if (!text) return '';
+    return String(text)
+      .replace(/^MERGE:/, 'DEU CERTO:')
+      .replace(/^REPLACE:/, 'ATENÇÃO:')
+      .replace(/^OK:/, 'DEU CERTO:')
+      .replace(/^PERMITIDO:/, 'DEU CERTO:')
+      .replace(/^REJEITADO:/, 'O EduPage recusou:')
+      .replace(/^INCONCLUSIVO:/, 'Não deu para concluir:')
+      .replace(/^Falha parcial:/, 'Só parte funcionou:')
+      .replace(/^Ainda presente/, 'Ainda está lá:')
+      .replace(/^Card desapareceu/, 'O cartão sumiu:')
+      .replace(/^Linha desapareceu/, 'A linha sumiu:')
+      .replace(/^Aula desapareceu/, 'A aula sumiu:');
+  }
 
   const SUBJECT_FIELDS = ['id', 'name', 'short', 'color', 'picture_url', 'constraints', 'timeoff',
     'customfields', 'contract_weight', 'temporary', 'temporary_key', 'edupageid', 'seminargroups'];
@@ -74,6 +206,10 @@
     console.warn('[probe] already installed', VERSION);
     return;
   }
+  if (window.__ttProbe) {
+    const oldHost = document.getElementById('tt-probe-host');
+    if (oldHost) oldHost.remove();
+  }
 
   const S = {
     version: VERSION,
@@ -93,6 +229,8 @@
     findings: {},
     pendingRestore: null,
     cleanupQueue: [],
+    confirm: null,
+    testSubjectId: null,
     internal: false,
     minimized: false
   };
@@ -145,6 +283,42 @@
     if (fromUrl) return String(fromUrl);
     const fromWin = window.EduPage && (window.EduPage.ttgpid || window.EduPage.documentId);
     return fromWin ? String(fromWin) : null;
+  }
+
+  /** Candidate ttgpids found in the page DOM/storage, excluding the open one. */
+  function discoverDocs() {
+    const found = {};
+    const add = function (value) {
+      const v = String(value == null ? '' : value).trim();
+      if (/^\d{5,}$/.test(v) && v !== S.ttgpid) found[v] = true;
+    };
+    try {
+      const nodes = document.querySelectorAll('a[href], option[value], [data-ttgpid]');
+      Array.prototype.forEach.call(nodes, function (node) {
+        const href = node.getAttribute('href') || '';
+        const value = node.getAttribute('value') || node.getAttribute('data-ttgpid') || '';
+        const m = href.match(/[?&]ttgpid=(\d+)/);
+        if (m) add(m[1]);
+        if (/^\d{5,}$/.test(value.trim())) add(value);
+      });
+      const html = document.documentElement ? document.documentElement.innerHTML : '';
+      const re = /ttgpid=(\d{5,})/g;
+      let hit;
+      while ((hit = re.exec(html))) add(hit[1]);
+    } catch (e) { /* ignore */ }
+    [window.localStorage, window.sessionStorage].forEach(function (store) {
+      try {
+        for (let i = 0; i < store.length; i += 1) {
+          const key = store.key(i);
+          const value = store.getItem(key) || '';
+          if (/ttgpid/i.test(key) || /ttgpid/i.test(value)) {
+            const m = value.match(/(?:ttgpid=)?(\d{5,})/);
+            if (m) add(m[1]);
+          }
+        }
+      } catch (e) { /* ignore */ }
+    });
+    return Object.keys(found);
   }
 
   /** Scan known EduPage namespaces for a security hash. */
@@ -212,6 +386,20 @@
     } finally {
       S.internal = false;
     }
+  }
+
+  /**
+   * Server error text for a ttdoc response, or null when it succeeded.
+   * EduPage puts the error code in `e` ("Error: 7650338916") and often leaves `em` undefined.
+   * @param {object|null} json parsed response
+   * @returns {string|null}
+   */
+  function apiError(json) {
+    if (!json) return 'resposta vazia';
+    if (json.parseError) return 'resposta inválida: ' + json.parseError;
+    if (!json.e) return null;
+    const msg = json.em && json.em !== 'undefined' ? ' (' + json.em + ')' : '';
+    return String(json.e) + msg;
   }
 
   /** Capture a ttdoc call from any transport. */
@@ -382,7 +570,7 @@
   /** Compact response for logs/report. */
   function summarizeResponse(json) {
     if (!json) return null;
-    if (json.e) return { error: json.em, code: json.en };
+    if (json.e) return { error: apiError(json) };
     const r = json.r || {};
     return {
       type: r.type || null,
@@ -402,6 +590,21 @@
     const call = await sendProbe({ op: 'fetch', needed_part: needed, needed_combos: {} },
       docId || S.ttgpid);
     return rowsOf(call.json, table);
+  }
+
+  /** Re-read the test subject so a manual UI edit is not overwritten with a stale snapshot. */
+  async function refreshTestSubject() {
+    const rows = await fetchRows('subjects', SUBJECT_FIELDS, S.ttgpid);
+    if (S.baseline) S.baseline.subjects = rows;
+    let row = null;
+    if (S.testSubjectId) {
+      row = rows.find(function (s) { return s.id === S.testSubjectId; }) || null;
+    } else {
+      row = findTestSubject(rows);
+    }
+    S.testSubject = row;
+    if (row) S.testSubjectId = row.id;
+    return row;
   }
 
   // ---------------------------------------------------------------- steps
@@ -433,6 +636,7 @@
           const b = parseBaseline(call.json);
           S.baseline = b;
           S.testSubject = findTestSubject(b.subjects);
+          S.testSubjectId = S.testSubject ? S.testSubject.id : null;
           S.target = findTarget(b);
           const g = b.globals || {};
           const bits = [
@@ -456,11 +660,11 @@
 
       mk({
         id: 'S1',
-        title: 'Escopo do catalogo (Gap 0)',
+        title: 'Escopo do catalogo (Gap 0) - opcional',
         risk: 'read',
-        why: 'Le as disciplinas de OUTRO ttgpid e compara. Decide se registry e compartilhado ou por documento.',
+        why: 'Le as disciplinas de OUTRO ttgpid e compara. Sem um segundo documento, clique Pular: o resto do plano nao depende disso.',
         requires: function (ctx) { return !!ctx.second; },
-        blockedReason: 'Informe o 2o ttgpid em "Documentos".',
+        blockedReason: 'Este teste é opcional. Se não tiver outro horário, clique em "Pular este teste".',
         docId: function () { return S.secondDocId; },
         desc: function () {
           return {
@@ -521,10 +725,11 @@
         id: 'S2',
         title: 'update subjects: merge ou replace?',
         risk: 'write',
+        needsTestSubject: true,
         why: 'Renomeia SO o name do sujeito descartavel. Se os outros campos sumirem, update substitui a linha inteira.',
         requires: function (ctx) { return !!(ctx.testSubject && ctx.testSubject.id); },
         blockedReason: 'Sem sujeito descartavel. Rode S0 ou crie um sujeito de teste.',
-        before: function (ctx) { this.before = clone(ctx.testSubject); },
+        before: function (ctx) { this.snapshot = clone(ctx.testSubject); },
         desc: function (ctx) {
           if (!ctx.testSubject) return null;
           return {
@@ -537,7 +742,7 @@
             call.rows.some(function (r) { return r.id === S.testSubject.id; });
         },
         verify: async function (ctx, call) {
-          const before = this.before;
+          const before = this.snapshot;
           const afterRows = await fetchRows('subjects', SUBJECT_FIELDS, ctx.docId);
           const after = afterRows.find(function (s) { return s.id === before.id; });
           if (!after) {
@@ -569,6 +774,7 @@
         id: 'S3',
         title: 'short duplicado e permitido?',
         risk: 'write',
+        needsTestSubject: true,
         why: 'Cria outra disciplina com o mesmo short do sujeito de teste. Decide se short pode ser chave de resolver.',
         requires: function (ctx) { return !!(ctx.testSubject && ctx.testSubject.short); },
         blockedReason: 'Sujeito de teste sem short.',
@@ -614,7 +820,7 @@
         why: 'Reenvia o card alvo com APENAS classroomids (mesmo valor). Se period/days/weeks sumirem, update substitui a linha.',
         requires: function (ctx) { return !!(ctx.target && ctx.target.card); },
         blockedReason: 'Card alvo nao resolvido (ECA-6AN / QUA / periodo 14).',
-        before: function (ctx) { this.before = clone(ctx.target.card); },
+        before: function (ctx) { this.snapshot = clone(ctx.target.card); },
         desc: function (ctx) {
           if (!ctx.target || !ctx.target.card) return null;
           return {
@@ -631,7 +837,7 @@
             call.rows.some(function (r) { return r.id === S.target.card.id; });
         },
         verify: async function (ctx, call) {
-          const before = this.before;
+          const before = this.snapshot;
           const cards = await fetchRows('cards', CARD_FIELDS, ctx.docId);
           const after = cards.find(function (c) { return c.id === before.id; });
           if (!after) {
@@ -661,6 +867,7 @@
         id: 'S5',
         title: 'delete subjects: contrato e retorno',
         risk: 'write',
+        needsTestSubject: true,
         why: 'Apaga o sujeito descartavel. Captura o shape da resposta e limpa o teste.',
         requires: function (ctx) { return !!(ctx.testSubject && ctx.testSubject.id); },
         blockedReason: 'Sem sujeito descartavel para apagar.',
@@ -1107,6 +1314,9 @@
     const step = currentStep();
     if (!step) return;
     if (step.risk === 'blocked') { log('step blocked', step.id); return; }
+    if (step.needsTestSubject) {
+      try { await refreshTestSubject(); } catch (e) { log('refresh test subject failed', e); }
+    }
     const c = ctx();
     if (step.requires && !step.requires(c)) {
       step.conclusion = step.blockedReason || 'pre-requisito ausente';
@@ -1128,12 +1338,13 @@
     }
     if (step.risk === 'write' && !silent) {
       const docId = step.docId ? step.docId(c) : c.docId;
-      const preview = JSON.stringify(desc, null, 2);
-      const ok = window.confirm(
-        'GRAVACAO no documento ' + docId + '\n\n' + preview.slice(0, 1500) +
-        '\n\nExecutar?'
-      );
-      if (!ok) return;
+      S.confirm = {
+        kind: 'run',
+        stepId: step.id,
+        text: 'Este teste vai ALTERAR o horário ' + docId + '. Confirmar?'
+      };
+      render();
+      return;
     }
     step.status = 'running';
     render();
@@ -1147,9 +1358,10 @@
       return;
     }
     step.request = call;
-    if (call.json && call.json.e) {
+    const err = apiError(call.json);
+    if (err) {
       step.status = 'failed';
-      step.conclusion = 'API error ' + call.json.en + ': ' + call.json.em;
+      step.conclusion = 'O EduPage recusou: ' + err + '. Nada foi alterado. Me envie o relatório.';
       render();
       return;
     }
@@ -1177,6 +1389,8 @@
     S.findings = {};
     S.pendingRestore = null;
     S.cleanupQueue = [];
+    S.confirm = null;
+    S.testSubjectId = null;
     S.steps.forEach(function (s) {
       s.status = 'pending';
       s.conclusion = '';
@@ -1189,42 +1403,80 @@
   }
 
   /** Restore a row wiped by replace semantics. */
-  async function applyRestore() {
+  async function applyRestore(force) {
     const pending = S.pendingRestore;
     if (!pending) return;
+    if (!force) {
+      S.confirm = {
+        kind: 'restore',
+        text: 'Desfazer a alteração em ' + pending.table + ' ' + pending.row.id + '?'
+      };
+      render();
+      return;
+    }
     const desc = { op: 'update', data: { table: pending.table, rows: [pending.row] } };
-    const ok = window.confirm('Restaurar ' + pending.table + ' ' + pending.row.id + '?\n\n' +
-      JSON.stringify(desc, null, 2).slice(0, 1200));
-    if (!ok) return;
     try {
-      await sendProbe(desc, S.ttgpid);
-      S.pendingRestore = null;
-      log('restored', pending.table, pending.row.id);
+      const call = await sendProbe(desc, S.ttgpid);
+      const err = apiError(call.json);
+      if (err) {
+        log('restore failed', pending.table, pending.row.id, err);
+        S.confirm = { kind: 'info', text: 'Desfazer falhou: ' + err + '. Me envie o relatório.' };
+      } else {
+        S.pendingRestore = null;
+        log('restored', pending.table, pending.row.id);
+      }
     } catch (e) {
       log('restore failed', e);
+      S.confirm = { kind: 'info', text: 'Desfazer falhou: ' + e.message };
     }
     render();
   }
 
   /** Delete queued probe rows. */
-  async function applyCleanup() {
+  async function applyCleanup(force) {
     if (!S.cleanupQueue.length) return;
-    const ok = window.confirm('Apagar ' + S.cleanupQueue.length + ' grupo(s) de linhas de teste?');
-    if (!ok) return;
+    if (!force) {
+      const total = S.cleanupQueue.reduce(function (n, item) { return n + item.ids.length; }, 0);
+      S.confirm = {
+        kind: 'cleanup',
+        text: 'Apagar ' + total + ' linha(s) de teste? Elas não são usadas em aulas.'
+      };
+      render();
+      return;
+    }
+    // Keep every id the server refused, so the banner stays up instead of silently forgetting it.
     const queue = S.cleanupQueue.slice();
+    const left = [];
+    const errors = [];
     for (let i = 0; i < queue.length; i += 1) {
       const item = queue[i];
+      const failedIds = [];
       for (let j = 0; j < item.ids.length; j += 1) {
+        let err = null;
         try {
-          await sendProbe({ op: 'delete', data: { table: item.table, rows: [{ id: item.ids[j] }] } },
+          const call = await sendProbe({ op: 'delete', data: { table: item.table, rows: [{ id: item.ids[j] }] } },
             item.docId || S.ttgpid);
-          log('cleanup', item.table, item.ids[j], item.docId || S.ttgpid);
+          err = apiError(call.json);
         } catch (e) {
-          log('cleanup failed', item.table, item.ids[j], e);
+          err = e.message;
+        }
+        if (err) {
+          failedIds.push(item.ids[j]);
+          errors.push(item.table + ' ' + item.ids[j] + ': ' + err);
+          log('cleanup failed', item.table, item.ids[j], err);
+        } else {
+          log('cleanup', item.table, item.ids[j], item.docId || S.ttgpid);
         }
       }
+      if (failedIds.length) left.push(Object.assign({}, item, { ids: failedIds }));
     }
-    S.cleanupQueue = [];
+    S.cleanupQueue = left;
+    if (errors.length) {
+      S.confirm = {
+        kind: 'info',
+        text: 'O EduPage não deixou apagar: ' + errors.join('; ') + '. Apague pela tela do EduPage.'
+      };
+    }
     render();
   }
 
@@ -1352,7 +1604,12 @@
       '.badge.blocked{background:#450a0a;color:#fca5a5;border:1px solid #7f1d1d}',
       '.sid{color:#6b7280;font-size:10px}',
       '.title{font-size:12.5px;font-weight:700;color:#f5f3ff;margin-bottom:2px}',
-      '.why{color:#9ca3af;font-size:11px;margin-bottom:6px}',
+      '.doit{background:#1e1b4b;border:1px solid #6d28d9;border-radius:7px;padding:7px 9px;font-size:11.5px;color:#ede9fe;font-weight:700;margin:4px 0 6px}',
+      '.why{color:#9ca3af;font-size:11px;margin-bottom:6px;white-space:pre-wrap}',
+      '.howto{background:#111827;border:1px solid #374151;border-radius:7px;padding:6px 8px;font-size:10.5px;color:#cbd5e1}',
+      '.howto ol{margin:4px 0 0 16px;padding:0}',
+      '.howto li{margin:2px 0}',
+      '.hint{font-size:10px;color:#6b7280;margin:4px 0 6px;line-height:1.4}',
       'pre.payload{margin:0 0 7px;padding:7px;background:#08090d;border:1px solid #1f2937;border-radius:6px;',
       'max-height:150px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:#a5f3fc;font-size:10.5px}',
       '.actions{display:flex;gap:6px;flex-wrap:wrap}',
@@ -1382,33 +1639,42 @@
       '</style>',
       '<div class="panel" id="panel">',
       '  <div class="hdr" id="hdr">',
-      '    <span class="dot"></span><b>EduPage Probe</b>',
-      '    <span class="prog" id="prog">0/0</span>',
+      '    <span class="dot"></span><b>Testes do EduPage</b>',
+      '    <span class="prog" id="prog">0 de 0</span>',
       '    <button class="ghost" data-action="min" style="padding:0 6px">-</button>',
       '  </div>',
       '  <div class="body" id="body">',
-      '    <div class="meta"><span id="meta"></span><button class="ghost" data-action="rebaseline">baseline</button></div>',
+      '    <div class="meta"><span id="meta"></span><button class="ghost" data-action="rebaseline">reler</button></div>',
+      '    <details class="howto" open><summary>Como usar (3 passos)</summary>',
+      '      <ol><li>Leia a caixa roxa "O que fazer agora".</li>',
+      '      <li>Clique no botão indicado. Se abrir uma confirmação, clique OK.</li>',
+      '      <li>Espere o "Resultado" e siga para o próximo teste.</li></ol>',
+      '      <div class="hint">No fim, clique em "Copiar relatório" e cole no chat.</div>',
+      '    </details>',
       '    <div id="banner"></div>',
       '    <div class="card" id="stepCard">',
       '      <div class="row"><span class="badge" id="risk"></span><span class="sid" id="sid"></span></div>',
       '      <div class="title" id="title"></div>',
+      '      <div class="doit" id="doit"></div>',
       '      <div class="why" id="why"></div>',
       '      <pre class="payload" id="payload"></pre>',
       '      <div class="actions" id="actions"></div>',
       '      <div class="conclusion" id="conclusion"></div>',
       '    </div>',
-      '    <details class="cfg"><summary>Documentos</summary>',
-      '      <label>2o doc (catalogo) <input id="secondDoc" placeholder="ttgpid"></label>',
-      '      <label>Sandbox (conteudo) <input id="sandboxDoc" placeholder="ttgpid"></label>',
-      '      <button data-action="applyDocs">aplicar</button>',
+      '    <details class="cfg"><summary>Outros horários (opcional)</summary>',
+      '      <div class="hint">Só preencha se tiver. "Outro horário" serve para comparar. "Horário de teste" é uma cópia onde criamos e apagamos coisas sem risco.</div>',
+      '      <label>Outro horário <input id="secondDoc" placeholder="ex.: 12345678"></label>',
+      '      <label>Horário de teste <input id="sandboxDoc" placeholder="ex.: 87654321"></label>',
+      '      <button data-action="applyDocs">Salvar</button>',
+      '      <button class="ghost" data-action="discover">Procurar sozinho</button>',
       '    </details>',
       '    <details class="steps"><summary>Passos</summary><div class="steplist" id="stepList"></div></details>',
-      '    <details class="log" open><summary>Log</summary><div id="log"></div></details>',
+      '    <details class="log"><summary>Log técnico</summary><div id="log"></div></details>',
       '  </div>',
       '  <div class="ftr">',
-      '    <button data-action="copyMd">Markdown</button>',
-      '    <button data-action="copyJson">JSON</button>',
-      '    <button class="ghost" data-action="reset">reset</button>',
+      '    <button data-action="copyMd">Copiar relatório</button>',
+      '    <button data-action="copyJson">Copiar dados</button>',
+      '    <button class="ghost" data-action="reset">recomeçar</button>',
       '  </div>',
       '</div>'
     ].join('');
@@ -1423,6 +1689,7 @@
     UI.risk = shadow.getElementById('risk');
     UI.sid = shadow.getElementById('sid');
     UI.title = shadow.getElementById('title');
+    UI.doit = shadow.getElementById('doit');
     UI.why = shadow.getElementById('why');
     UI.payload = shadow.getElementById('payload');
     UI.actions = shadow.getElementById('actions');
@@ -1469,13 +1736,43 @@
         S.minimized = !S.minimized;
         UI.panel.classList.toggle('min', S.minimized);
         return;
-      case 'run':
+      case 'run': {
+        const step = currentStep();
+        if (S.confirm && S.confirm.kind === 'run' && step && S.confirm.stepId === step.id) {
+          S.confirm = null;
+          return runCurrent(true);
+        }
         return runCurrent(false);
+      }
+      case 'confirm': {
+        const pending = S.confirm;
+        S.confirm = null;
+        if (!pending) return;
+        if (pending.kind === 'run') return runCurrent(true);
+        if (pending.kind === 'restore') return applyRestore(true);
+        if (pending.kind === 'cleanup') return applyCleanup(true);
+        if (pending.kind === 'rebaseline') {
+          reset();
+          return runCurrent(true);
+        }
+        if (pending.kind === 'reset') {
+          S.secondDocId = '';
+          S.sandboxDocId = '';
+          if (UI.secondDoc) UI.secondDoc.value = '';
+          if (UI.sandboxDoc) UI.sandboxDoc.value = '';
+          reset();
+          return runCurrent(true);
+        }
+        return null;
+      }
+      case 'cancelConfirm':
+        S.confirm = null;
+        return render();
       case 'skip':
         return skipCurrent();
       case 'rebaseline':
-        reset();
-        return runCurrent(true);
+        S.confirm = { kind: 'rebaseline', text: 'Isto apaga o progresso e começa de novo. Continuar?' };
+        return render();
       case 'copyPayload': {
         const step = currentStep();
         if (!step) return;
@@ -1483,27 +1780,38 @@
         return copyText(JSON.stringify(desc, null, 2), 'payload');
       }
       case 'restore':
-        return applyRestore();
+        return applyRestore(false);
       case 'cleanup':
-        return applyCleanup();
+        return applyCleanup(false);
       case 'applyDocs':
         S.secondDocId = (UI.secondDoc.value || '').trim();
         S.sandboxDocId = (UI.sandboxDoc.value || '').trim();
         log('docs', { second: S.secondDocId, sandbox: S.sandboxDocId });
         return render();
+      case 'discover': {
+        const list = discoverDocs();
+        if (!list.length) {
+          log('nenhum outro horário encontrado nesta página');
+          S.confirm = {
+            kind: 'info',
+            text: 'Nenhum outro horário encontrado. Abra outro horário no EduPage e copie o número da URL.'
+          };
+          return render();
+        }
+        UI.secondDoc.value = list[0];
+        log('horários encontrados', list);
+        return render();
+      }
       case 'copyMd':
         return copyText(reportMd(), 'report.md');
       case 'copyJson':
         return copyText(JSON.stringify(reportJson(), null, 2), 'report.json');
-      case 'reset': {
-        if (!window.confirm('Resetar o probe? Os dados de teste ja criados NAO serao apagados.')) return;
-        S.secondDocId = '';
-        S.sandboxDocId = '';
-        UI.secondDoc.value = '';
-        UI.sandboxDoc.value = '';
-        reset();
-        return runCurrent(true);
-      }
+      case 'reset':
+        S.confirm = {
+          kind: 'reset',
+          text: 'Isto apaga o progresso dos testes. Os dados de teste já criados NÃO serão apagados. Continuar?'
+        };
+        return render();
       default:
         return null;
     }
@@ -1529,8 +1837,8 @@
   function render() {
     if (!UI.shadow) return;
     const done = S.steps.filter(function (s) { return s.status === 'done'; }).length;
-    UI.prog.textContent = done + '/' + S.steps.length;
-    UI.meta.textContent = 'doc ' + (S.ttgpid || '?') + ' | gsh ' + (S.gsh ? 'ok' : '?') + ' | v' + VERSION;
+    UI.prog.textContent = done + ' de ' + S.steps.length;
+    UI.meta.textContent = 'horário ' + (S.ttgpid || '?') + ' | conexão ' + (S.gsh ? 'ok' : '?');
     if (UI.secondDoc && UI.shadow.activeElement !== UI.secondDoc) UI.secondDoc.value = S.secondDocId;
     if (UI.sandboxDoc && UI.shadow.activeElement !== UI.sandboxDoc) UI.sandboxDoc.value = S.sandboxDocId;
 
@@ -1538,32 +1846,42 @@
     const step = currentStep();
     if (step && S.lastStepId !== step.id) {
       S.lastStepId = step.id;
-      log('NEXT', step.id + ' — ' + step.title);
+      log('NEXT', step.id + ' — ' + ((step.plain && step.plain.title) || step.title));
     }
     if (!step) {
       UI.risk.className = 'badge read';
-      UI.risk.textContent = 'done';
+      UI.risk.textContent = 'fim';
       UI.sid.textContent = '';
-      UI.title.textContent = 'Plano concluido';
-      UI.why.textContent = 'Exporte o Markdown/JSON e cole no chat.';
+      UI.title.textContent = 'Testes concluídos';
+      UI.doit.textContent = '';
+      UI.why.textContent = 'Clique em "Copiar relatório" e cole no chat.';
       UI.payload.textContent = '';
       UI.actions.innerHTML = '';
       UI.conclusion.textContent = '';
     } else {
+      const p = step.plain || {};
+      const riskLabel = step.risk === 'write' ? 'vai alterar'
+        : step.risk === 'blocked' ? 'não fazer' : 'só leitura';
       UI.risk.className = 'badge ' + step.risk;
-      UI.risk.textContent = step.risk;
+      UI.risk.textContent = riskLabel;
       UI.sid.textContent = step.id;
-      UI.title.textContent = step.title;
-      UI.why.textContent = step.why || '';
+      UI.title.textContent = p.title || step.title;
+      UI.doit.textContent = p.action || '';
+      const lines = [];
+      if (p.what || step.why) lines.push(p.what || step.why);
+      if (p.good) lines.push('Se der certo: ' + p.good);
+      if (p.bad) lines.push('Se não: ' + p.bad);
+      UI.why.textContent = lines.join('\n');
       let payload = '';
       try {
         const desc = step.desc ? step.desc(ctx()) : null;
-        payload = desc ? JSON.stringify(desc, null, 2) : '(sem payload — passo bloqueado ou pre-requisito ausente)';
+        payload = desc ? JSON.stringify(desc, null, 2) : '(nada a enviar neste passo)';
       } catch (e) {
-        payload = 'build error: ' + e.message;
+        payload = 'erro ao montar: ' + e.message;
       }
       UI.payload.textContent = payload;
-      UI.conclusion.textContent = step.conclusion || '';
+      UI.conclusion.textContent = step.conclusion
+        ? 'Resultado: ' + plainConclusion(step.conclusion) : '';
       renderActions(step);
     }
     renderSteps();
@@ -1573,15 +1891,38 @@
   /** Banner for restore/cleanup obligations. */
   function renderBanner() {
     UI.banner.innerHTML = '';
+    if (S.confirm) {
+      const div = document.createElement('div');
+      div.className = 'banner amber';
+      const span = document.createElement('span');
+      span.textContent = S.confirm.text;
+      div.appendChild(span);
+      if (S.confirm.kind !== 'info') {
+        const yes = document.createElement('button');
+        yes.className = 'warn';
+        yes.setAttribute('data-action', 'confirm');
+        yes.textContent = S.confirm.kind === 'run' ? 'Confirmar teste'
+          : S.confirm.kind === 'restore' ? 'Confirmar desfazer'
+            : S.confirm.kind === 'cleanup' ? 'Confirmar apagar'
+              : 'Confirmar';
+        div.appendChild(yes);
+      }
+      const no = document.createElement('button');
+      no.className = 'ghost';
+      no.setAttribute('data-action', 'cancelConfirm');
+      no.textContent = S.confirm.kind === 'info' ? 'OK' : 'Cancelar';
+      div.appendChild(no);
+      UI.banner.appendChild(div);
+    }
     if (S.pendingRestore) {
       const div = document.createElement('div');
       div.className = 'banner red';
       const span = document.createElement('span');
-      span.textContent = 'RESTORE pendente: ' + S.pendingRestore.table + ' ' + S.pendingRestore.row.id;
+      span.textContent = 'Precisamos desfazer uma alteração em ' + S.pendingRestore.table + ' ' + S.pendingRestore.row.id;
       const btn = document.createElement('button');
       btn.className = 'warn';
       btn.setAttribute('data-action', 'restore');
-      btn.textContent = 'Restaurar agora';
+      btn.textContent = 'Desfazer agora';
       div.appendChild(span);
       div.appendChild(btn);
       UI.banner.appendChild(div);
@@ -1591,10 +1932,10 @@
       const div = document.createElement('div');
       div.className = 'banner amber';
       const span = document.createElement('span');
-      span.textContent = 'Limpeza pendente: ' + total + ' linha(s) de teste.';
+      span.textContent = 'Ficaram ' + total + ' linha(s) de teste para apagar.';
       const btn = document.createElement('button');
       btn.setAttribute('data-action', 'cleanup');
-      btn.textContent = 'Apagar';
+      btn.textContent = 'Apagar testes';
       div.appendChild(span);
       div.appendChild(btn);
       UI.banner.appendChild(div);
@@ -1613,11 +1954,11 @@
       UI.actions.appendChild(btn);
     };
     if (step.risk !== 'blocked') {
-      add(step.risk === 'write' ? 'Executar (grava)' : 'Executar leitura', 'run',
+      add(step.risk === 'write' ? 'Executar este teste' : 'Ler agora', 'run',
         step.risk === 'write' ? 'warn' : '');
     }
-    if (step.desc) add('Copiar payload', 'copyPayload', 'ghost');
-    add('Pular', 'skip', 'ghost');
+    if (step.desc) add('Copiar dados', 'copyPayload', 'ghost');
+    add('Pular este teste', 'skip', 'ghost');
   }
 
   /** Step list with status glyphs. */
@@ -1662,11 +2003,15 @@
         progress: S.steps.filter(function (s) { return s.status === 'done'; }).length + '/' + S.steps.length,
         findings: S.findings,
         pendingRestore: S.pendingRestore,
-        cleanupQueue: S.cleanupQueue
+        cleanupQueue: S.cleanupQueue,
+        confirm: S.confirm
       };
     },
     run: function () { return runCurrent(false); },
     runSilent: function () { return runCurrent(true); },
+    confirm: function () { return onAction('confirm'); },
+    cancel: function () { return onAction('cancelConfirm'); },
+    discover: discoverDocs,
     skip: skipCurrent,
     verify: function () { return runCurrent(false); },
     reset: reset,
@@ -1688,6 +2033,7 @@
     }
     S.gsh = scanWindowForGsh() || scanScriptsForGsh();
     S.steps = defineSteps();
+    S.steps.forEach(function (step) { step.plain = PLAIN[step.id] || null; });
     installFetchHook();
     installXhrHook();
     buildUI();
