@@ -9,9 +9,9 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: one tab per tool (Professores · Disciplinas · Salas). Each tab is file → numbers →
- * one primary action; lists and warnings are collapsed; confirmations and messages live in
- * the footer. Loading a file runs the read-only comparison automatically.
+ * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc.). Each tab is
+ * file → numbers → one primary action; lists and warnings are collapsed; confirmations and
+ * messages live in the footer. Loading a file runs the read-only comparison automatically.
  *
  * Tools
  * -----
@@ -30,7 +30,11 @@
  *    that already exist; preview + confirm + verify + undo.
  * 4. Salas (CSV "Alocação Salas de Aula - Salas"): adds one `classrooms` row per real room —
  *    name "<Bloco> - <Sala>", short "Abreviação". Aggregation rows ("Agrega …") are not created;
- *    they are expanded into their member rooms for the subject-room mapping.
+ *    they are expanded into their member rooms for tool 5.
+ * 5. Salas das disciplinas (CSV "… - Disciplinas"): maps rows to subjects "<Curso><Ano> - <Disciplina>"
+ *    and writes `subjects.metaclassroomids = [...Preferenciais, "*normal", ...Viáveis]`
+ *    (Optimal before the marker, Normal after). Subjects no CSV row matches get the "Qualquer Sala"
+ *    rooms as Optimal. Reports every mismatch; backup + verify + undo.
  *
  * Safety (AGENTS.md §2)
  * ---------------------
@@ -85,7 +89,12 @@
     roomsCsv: null,
     roomPlan: null,
     createdRooms: null,
-    tab: 'teachers'
+    subjectRoomsCsv: null,
+    subjectRoomPlan: null,
+    subjectRoomsBackup: null,
+    tab: 'teachers',
+    manualMap: { subjects: {}, rooms: {} },
+    resolverOpen: false
   };
 
   // ---------------------------------------------------------------- page context
@@ -1089,26 +1098,287 @@
     }
   }
 
-  /** Read a rooms CSV chosen in its card. */
-  function onRoomFile(file) {
+  // ---------------------------------------------------------------- subject rooms (CSV "Alocação Salas de Aula - Disciplinas")
+
+  /** Manual-map value meaning "ignore this row / this room". */
+  const SKIP = '__skip';
+
+  /**
+   * localStorage key for the operator's manual matches, per timetable name (the ttgpid changes
+   * every time the document is reopened). Values are subject names / room abbreviations, not ids.
+   */
+  function manualMapKey() { return 'edu-tools-manual-map-' + (S.docName || S.ttgpid); }
+
+  /** Load the manual map once the timetable name is known. */
+  function ensureManualMap() {
+    const key = manualMapKey();
+    if (S.manualMapKey !== key) { S.manualMap = loadManualMap(); S.manualMapKey = key; }
+  }
+
+  /** Load manual matches saved for this document (never throws). */
+  function loadManualMap() {
+    try {
+      const raw = localStorage.getItem(manualMapKey());
+      const m = raw ? JSON.parse(raw) : null;
+      if (m && m.subjects && m.rooms) return m;
+    } catch (e) { /* ignore */ }
+    return { subjects: {}, rooms: {} };
+  }
+
+  /** Persist manual matches for this document (never throws). */
+  function saveManualMap() {
+    try { localStorage.setItem(manualMapKey(), JSON.stringify(S.manualMap)); } catch (e) { /* ignore */ }
+  }
+
+  /** Aggregation used as the Optimal default for subjects that no CSV row matched. */
+  const COMMON_ROOMS = 'Qualquer Sala';
+
+  /** Marker in `subjects.metaclassroomids`: rooms before it are Optimal, after it Normal. */
+  const NORMAL_MARKER = '*normal';
+
+  /** Split "Salas B18, S16" into room tokens. */
+  function roomTokens(cell) {
+    return String(cell || '').split(',').map(function (t) { return t.trim(); }).filter(Boolean);
+  }
+
+  /**
+   * Build the assignment plan: map every CSV row to a subject ("<Curso><Ano> - <Disciplina>"),
+   * expand aggregations, resolve room abbreviations to classroom ids, and build
+   * metaclassroomids = [...optimal, "*normal", ...normal]. Every mismatch is reported.
+   */
+  async function planSubjectRooms() {
+    if (!S.subjectRoomsCsv) return;
+    ensureManualMap();
+    if (!S.roomsCsv) {
+      S.message = { kind: 'error', text: 'Carregue antes o CSV de salas (cartão 4): ele define os agrupamentos.' };
+      return render();
+    }
+    S.busy = true;
+    render();
+    try {
+      const t = await fetchTables({ subjects: ['id', 'name', 'short', 'metaclassroomids'], classrooms: ['id', 'name', 'short'] });
+      const subjects = t.subjects || [];
+      const classrooms = t.classrooms || [];
+      const subIndex = keyIndex(subjects, function (s) { return s.name; });
+      const unmatchedRows = [];
+      const unresolvedRooms = {};
+      subjects.forEach(function (s) {
+        // Joint subject "TSI1/ECA8 - X" also answers to "TSI1 - X" and "ECA8 - X" (unless those exist).
+        const m = String(s.name).match(/^([A-Z]+\d+(?:\/[A-Z]+\d+)+) - (.+)$/);
+        if (m) m[1].split('/').forEach(function (p) { subIndex.add(p + ' - ' + m[2], s); });
+      });
+      const csvRoom = {};
+      S.roomsCsv.rooms.forEach(function (r) { csvRoom[normalizeText(r.short)] = r; });
+      const aggs = {};
+      Object.keys(S.roomsCsv.aggregations).forEach(function (k) { aggs[normalizeText(k)] = S.roomsCsv.aggregations[k]; });
+
+      const issues = [];
+      const byId = {};
+      // Resolve one CSV cell into classroom ids; `missing` collects what could not be resolved.
+      const resolve = function (cell, missing) {
+        const ids = [];
+        // A manual room choice (or "ignorar") wins over automatic matching.
+        const take = function (sh, reason, auto) {
+          const manual = S.manualMap.rooms[normalizeText(sh)];
+          if (manual === SKIP) return;
+          const room = manual ? classrooms.find(function (c) { return normalizeText(c.short) === normalizeText(manual); }) || null : auto;
+          if (!room) {
+            missing.push('"' + sh + '" ' + reason);
+            unresolvedRooms[sh] = reason;
+            return;
+          }
+          if (ids.indexOf(room.id) === -1) ids.push(room.id);
+        };
+        roomTokens(cell).forEach(function (tok) {
+          const key = normalizeText(tok);
+          const shorts = aggs[key] || (csvRoom[key] ? [csvRoom[key].short] : null);
+          if (!shorts) { take(tok, 'não está no CSV de salas', null); return; }
+          shorts.forEach(function (sh) { take(sh, 'não existe no EduPage', matchClassroom(csvRoom[normalizeText(sh)], classrooms)); });
+        });
+        return ids;
+      };
+
+      const matched = {};
+      S.subjectRoomsCsv.rows.forEach(function (r) {
+        const prefix = String(r['Curso'] || '').toUpperCase() + String(r['Sem / Ano'] || '');
+        const name = prefix + ' - ' + r['Disciplina'];
+        const label = name + ' (linha ' + r.__line + ')';
+        const manual = S.manualMap.subjects[matchKey(name)];
+        if (manual === SKIP) { issues.push(label + ': ignorada pelo operador'); return; }
+        const subject = manual ? subIndex.get(manual) : subIndex.get(name);
+        if (manual && !subject) { issues.push(label + ': o casamento manual aponta para uma disciplina que não existe mais'); }
+        if (subject) matched[subject.id] = true;
+        if (!subject) {
+          if (subIndex.count(name) > 1) { issues.push(label + ': mais de uma disciplina com esse nome no EduPage'); return; }
+          const hint = suggestSubject(name, subjects);
+          issues.push(label + ': disciplina não cadastrada no EduPage' + (hint ? ' — parecida com "' + hint.name + '"?' : ''));
+          unmatchedRows.push({ key: name, label: label, hintId: hint ? hint.id : null });
+          return;
+        }
+        if (!roomTokens(r['Salas Preferenciais']).length && !roomTokens(r['Salas Viáveis']).length) {
+          issues.push(label + ': sem salas no CSV (não alterada)');
+          return;
+        }
+        const missing = [];
+        const optimal = resolve(r['Salas Preferenciais'], missing);
+        const normal = resolve(r['Salas Viáveis'], missing).filter(function (id) { return optimal.indexOf(id) === -1; });
+        if (missing.length) {
+          // Fail closed: never write a partial room list.
+          issues.push(label + ': não alterada — sala ' + missing.join(', sala '));
+          return;
+        }
+        if (byId[subject.id]) { issues.push(label + ': disciplina repetida no CSV (vale a primeira linha)'); return; }
+        const next = optimal.concat(normal.length ? [NORMAL_MARKER].concat(normal) : []);
+        byId[subject.id] = {
+          id: subject.id, name: subject.name, before: subject.metaclassroomids || [], after: next,
+          optimal: optimal.length, normal: normal.length,
+          same: JSON.stringify(subject.metaclassroomids || []) === JSON.stringify(next)
+        };
+      });
+      // Subjects that no CSV row matched get the common rooms as Optimal.
+      const unmatched = subjects.filter(function (s) { return !matched[s.id]; });
+      let defaults = 0;
+      if (unmatched.length) {
+        const commonMissing = [];
+        const common = resolve(COMMON_ROOMS, commonMissing);
+        if (commonMissing.length || !common.length) {
+          issues.push(unmatched.length + ' disciplina(s) sem linha no CSV não receberam salas comuns: "' + COMMON_ROOMS +
+            '" — sala ' + (commonMissing.join(', sala ') || 'nenhuma resolvida'));
+        } else {
+          unmatched.forEach(function (s) {
+            byId[s.id] = {
+              id: s.id, name: s.name, before: s.metaclassroomids || [], after: common.slice(),
+              optimal: common.length, normal: 0, isDefault: true,
+              same: JSON.stringify(s.metaclassroomids || []) === JSON.stringify(common)
+            };
+            defaults += 1;
+          });
+        }
+      }
+      const items = Object.keys(byId).map(function (k) { return byId[k]; });
+      const roomShort = {};
+      classrooms.forEach(function (c) { roomShort[c.id] = c.short; });
+      S.subjectRoomPlan = {
+        items: items,
+        defaults: defaults,
+        unmatchedRows: unmatchedRows,
+        unresolvedRooms: unresolvedRooms,
+        defaultIds: items.filter(function (i) { return i.isDefault; }).map(function (i) { return i.id; }),
+        subjects: subjects.map(function (x) { return { id: x.id, name: x.name }; }),
+        classrooms: classrooms.map(function (x) { return { id: x.id, name: x.name, short: x.short }; }),
+        toUpdate: items.filter(function (i) { return !i.same; }),
+        issues: issues,
+        roomShort: roomShort
+      };
+      S.message = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao preparar: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: back up, write metaclassroomids, verify, keep undo. */
+  async function applySubjectRooms() {
+    const items = S.subjectRoomPlan.toUpdate.slice();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Gravando salas de ' + items.length + ' disciplina(s)…' };
+    render();
+    S.subjectRoomsBackup = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName,
+      subjects: items.map(function (i) { return { id: i.id, name: i.name, metaclassroomids: i.before }; }) };
+    downloadJson('audit-subject-rooms-before-' + fileStamp() + '.json', S.subjectRoomsBackup);
+    try {
+      const res = await writeSubjectRooms(items.map(function (i) { return { id: i.id, name: i.name, value: i.after, before: i.before }; }), 'assign-subject-rooms');
+      S.message = res.failed.length
+        ? { kind: 'error', text: 'Gravado, mas a conferência falhou para: ' + res.failed.join(', ') }
+        : { kind: 'ok', text: 'Pronto: salas de ' + items.length + ' disciplina(s) gravadas e conferidas relendo do EduPage.' };
+      S.subjectRoomPlan = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. Use "Desfazer salas".' };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: restore metaclassroomids from the backup. */
+  async function undoSubjectRooms() {
+    S.busy = true;
+    render();
+    try {
+      const res = await writeSubjectRooms(S.subjectRoomsBackup.subjects.map(function (s) {
+        return { id: s.id, name: s.name, value: s.metaclassroomids, before: null };
+      }), 'undo-subject-rooms');
+      S.message = res.failed.length
+        ? { kind: 'error', text: 'Desfazer não conferiu para: ' + res.failed.join(', ') }
+        : { kind: 'ok', text: 'Desfeito: salas anteriores de ' + S.subjectRoomsBackup.subjects.length + ' disciplina(s) restauradas.' };
+      if (!res.failed.length) S.subjectRoomsBackup = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /**
+   * Write `subjects.metaclassroomids` in chunks and verify each row by re-fetch.
+   * @param {Array<{id:string,name:string,value:string[],before:string[]|null}>} items
+   * @param {string} action audit label
+   * @returns {Promise<{failed:string[]}>}
+   */
+  async function writeSubjectRooms(items, action) {
+    for (let i = 0; i < items.length; i += CHUNK) {
+      await send({ op: 'update', data: { table: 'subjects', rows: items.slice(i, i + CHUNK).map(function (it) {
+        return { id: it.id, metaclassroomids: it.value };
+      }) } });
+    }
+    const now = (await fetchTables({ subjects: ['id', 'metaclassroomids'] })).subjects || [];
+    const failed = [];
+    items.forEach(function (it) {
+      const row = now.find(function (s) { return s.id === it.id; });
+      const ok = !!row && JSON.stringify(row.metaclassroomids || []) === JSON.stringify(it.value);
+      if (!ok) failed.push(it.name);
+      S.audit.push({ at: new Date().toISOString(), action: action, ttgpid: S.ttgpid, doc: S.docName,
+        subjectId: it.id, name: it.name, before: it.before, after: row ? row.metaclassroomids : null, verifyOk: ok });
+    });
+    return { failed: failed };
+  }
+
+  /** Read a rooms CSV or subject-rooms CSV chosen in its card. */
+  function onRoomFile(kind, file) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = function () {
       try {
         const text = String(reader.result);
-        S.roomsCsv = parseRooms(text, file.name);
-        S.roomPlan = null;
-        S.message = null;
+        if (kind === 'rooms') {
+          S.roomsCsv = parseRooms(text, file.name);
+          S.roomPlan = null;
+          S.subjectRoomPlan = null;
+          S.message = null;
+        } else {
+          const rows = csvObjects(text);
+          if (!rows.length || !('Disciplina' in rows[0]) || !('Salas Preferenciais' in rows[0])) {
+            throw new Error('cabeçalho esperado: Disciplina, Curso, Sem / Ano, …, Salas Preferenciais, Salas Viáveis');
+          }
+          rows.forEach(function (r, i) { r.__line = i + 2; });
+          S.subjectRoomsCsv = { source: file.name, rows: rows.filter(function (r) { return r['Disciplina']; }) };
+          S.subjectRoomPlan = null;
+          S.message = null;
+        }
       } catch (e) {
         S.message = { kind: 'error', text: file.name + ': ' + e.message };
         render();
         return;
       }
       render();
-      // Read-only comparison right away, so the tab shows what would be created.
+      // Read-only comparisons right away (rooms first: they define the aggregations).
       (async function () {
         if (!S.gsh) return;
-        await planRooms();
+        if (kind === 'rooms') await planRooms();
+        if (S.roomsCsv && S.subjectRoomsCsv) await planSubjectRooms();
       })();
     };
     reader.readAsText(file, 'utf-8');
@@ -1138,7 +1408,8 @@
 
   /** Audit report (no secrets). */
   function reportJson() {
-    return { tool: 'edupage-tools', version: VERSION, ttgpid: S.ttgpid, doc: S.docName, audit: S.audit, backup: S.backup };
+    return { tool: 'edupage-tools', version: VERSION, ttgpid: S.ttgpid, doc: S.docName, audit: S.audit, backup: S.backup,
+      manualMap: S.manualMap };
   }
 
   // ---------------------------------------------------------------- UI
@@ -1149,9 +1420,11 @@
   const TABS = [
     { id: 'teachers', label: 'Professores' },
     { id: 'subjects', label: 'Disciplinas' },
-    { id: 'rooms', label: 'Salas' }
+    { id: 'rooms', label: 'Salas' },
+    { id: 'subjectRooms', label: 'Salas × Disc.' }
   ];
 
+  /** Panel stylesheet. One accent (blue) for actions, amber only for writes, muted everything else. */
   const CSS = [
     ':host{all:initial}',
     '*{box-sizing:border-box}',
@@ -1183,6 +1456,7 @@
     '.kpi b{display:block;font-size:19px;line-height:1.2;color:#f8fafc;font-weight:650}',
     '.kpi span{font-size:11px;color:#9ca3af}',
     '.kpi.warn b{color:#fbbf24}.kpi.ok b{color:#4ade80}',
+    '.callout{display:flex;align-items:center;gap:10px;background:#1c1405;border:1px solid #78350f;border-radius:10px;padding:8px 10px;color:#fde68a;font-size:12px}',
     '.callout span{flex:1}',
     '.done{color:#86efac;font-size:12.5px;padding:2px 0}',
     '.empty{color:#6b7280;font-size:12px;padding:6px 0}',
@@ -1219,6 +1493,17 @@
     '.bar .x{background:none;border:none;color:inherit;opacity:.7;font-size:14px;line-height:1;padding:0 2px}',
     '.ghost{padding:6px 11px;border-radius:8px;border:1px solid #374151;background:#111827;color:#cbd5e1;font-size:12px}',
     '.min .tabs,.min .body,.min .foot{display:none}',
+    '.overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:2147483647;display:flex;align-items:center;justify-content:center;',
+    'font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:#e5e7eb}',
+    '.modal{width:min(820px,94vw);max-height:88vh;display:flex;flex-direction:column;background:#0f1117;border:1px solid #273449;border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,.6)}',
+    '.mh{display:flex;align-items:center;padding:12px 16px;border-bottom:1px solid #1f2937}.mh h3{margin:0;font-size:14px;color:#f8fafc}',
+    '.mb{padding:12px 16px;overflow:auto;display:flex;flex-direction:column;gap:10px}',
+    '.mb h4{margin:6px 0 0;font-size:12px;color:#93c5fd;font-weight:600}',
+    '.mf{display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid #1f2937}',
+    '.rrow{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid #161b26}',
+    '.rlabel{font-size:12px}.rlabel small{display:block;color:#6b7280}',
+    'select{width:100%;background:#0b0d12;color:#e5e7eb;border:1px solid #374151;border-radius:7px;padding:5px;font:inherit;font-size:12px}',
+    'select.sugg{border-color:#1d4ed8}'
   ].join('');
 
   /** Build the floating panel once; tab contents are re-rendered by render(). */
@@ -1238,7 +1523,8 @@
       '</div>' +
       // Hidden file inputs, triggered by the visible buttons.
       '<input type="file" id="fileDist" multiple accept=".csv,text/csv,.json,application/json" hidden>' +
-      '<input type="file" id="fileRooms" accept=".csv,text/csv" hidden>';
+      '<input type="file" id="fileRooms" accept=".csv,text/csv" hidden>' +
+      '<input type="file" id="fileSubjectRooms" accept=".csv,text/csv" hidden>';
     UI.shadow = shadow;
     UI.panel = shadow.getElementById('panel');
     UI.hdr = shadow.getElementById('hdr');
@@ -1252,7 +1538,8 @@
       input.addEventListener('change', function () { handler(input.files); input.value = ''; });
     };
     bindFile('fileDist', function (files) { onCsvFiles(files); });
-    bindFile('fileRooms', function (files) { onRoomFile(files && files[0]); });
+    bindFile('fileRooms', function (files) { onRoomFile('rooms', files && files[0]); });
+    bindFile('fileSubjectRooms', function (files) { onRoomFile('subjectRooms', files && files[0]); });
     shadow.addEventListener('click', function (ev) {
       const btn = ev.target.closest('[data-action]');
       if (btn && !btn.disabled) onAction(btn.getAttribute('data-action'), btn);
@@ -1286,6 +1573,7 @@
     S.confirm = { kind: kind, text: text };
     return render();
   }
+
   /** Dispatch panel buttons. */
   function onAction(action, btn) {
     if (action.indexOf('tab:') === 0) {
@@ -1319,7 +1607,8 @@
         const run = {
           apply: applyAllAvailable, undo: applyUndo,
           createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects,
-          createRooms: applyCreateRooms, undoRooms: undoCreateRooms
+          createRooms: applyCreateRooms, undoRooms: undoCreateRooms,
+          assignRooms: applySubjectRooms, undoAssignRooms: undoSubjectRooms
         }[pending && pending.kind];
         return run ? run() : render();
       }
@@ -1351,6 +1640,27 @@
         return ask('createRooms', 'Criar ' + S.roomPlan.toCreate.length + ' sala(s) em "' + S.docName + '"?');
       case 'undoRooms':
         return ask('undoRooms', 'Apagar as ' + S.createdRooms.classrooms.length + ' sala(s) criadas agora?');
+      case 'planSubjectRooms':
+        S.message = null;
+        return planSubjectRooms();
+      case 'assignRooms':
+        return ask('assignRooms', 'Gravar as salas de ' + S.subjectRoomPlan.toUpdate.length + ' disciplina(s) em "' +
+          S.docName + '"? As salas atuais delas são substituídas; um backup é baixado antes.');
+      case 'undoAssignRooms':
+        return ask('undoAssignRooms', 'Restaurar as salas anteriores de ' + S.subjectRoomsBackup.subjects.length + ' disciplina(s)?');
+      case 'openResolver':
+        return openResolver();
+      case 'resolverClose':
+        return closeResolver();
+      case 'resolverApply':
+        return applyResolver();
+      case 'clearManual':
+        ensureManualMap();
+        S.manualMap = { subjects: {}, rooms: {} };
+        saveManualMap();
+        return planSubjectRooms();
+      case 'issuesCopy':
+        return copyText(S.subjectRoomPlan ? S.subjectRoomPlan.issues.join('\n') : '', 'Inconsistências copiadas.');
       default:
         return null;
     }
@@ -1490,6 +1800,11 @@
     if (id === 'teachers') { const n = restrictedTeachers().length; return S.teachers.length ? [n || '✓', n ? 'warn' : 'ok'] : null; }
     if (id === 'subjects' && S.subjectPlan) { const n = S.subjectPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'rooms' && S.roomPlan) { const n = S.roomPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'subjectRooms' && S.subjectRoomPlan) {
+      const p = S.subjectRoomPlan;
+      const n = p.toUpdate.length;
+      return [n || '✓', n ? 'warn' : 'ok'];
+    }
     return null;
   }
 
@@ -1512,7 +1827,7 @@
     });
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms })[S.tab]();
+    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms })[S.tab]();
     renderFooter();
   }
 
@@ -1647,6 +1962,184 @@
       p ? ['Comparar de novo', 'planRooms', null, locked()] : null,
       S.createdRooms ? ['Desfazer criação', 'undoRooms', 'danger', locked()] : null
     ]));
+  }
+
+  /** Tab "Salas × Disciplinas": subject-room CSV -> metaclassroomids. */
+  function renderSubjectRooms() {
+    add(UI.body, el('p', 'lede', 'Preferenciais → Ótima · Viáveis → Normal · sem linha no CSV → salas comuns.'));
+    add(UI.body,
+      picker('fileRooms', 'Escolher CSV de salas…', S.roomsCsv ? [shortFile(S.roomsCsv.source) + ' · ' + S.roomsCsv.rooms.length + ' salas'] : []),
+      picker('fileSubjectRooms', 'Escolher CSV de salas por disciplina…',
+        S.subjectRoomsCsv ? [shortFile(S.subjectRoomsCsv.source) + ' · ' + S.subjectRoomsCsv.rows.length + ' linhas'] : []));
+    if (!S.roomsCsv || !S.subjectRoomsCsv) {
+      add(UI.body, el('div', 'empty', 'Carregue os dois CSVs ("Alocação Salas de Aula - Salas" e "- Disciplinas").'));
+      add(UI.body, S.subjectRoomsBackup ? links([['Desfazer salas', 'undoAssignRooms', 'danger', locked()]]) : null);
+      return;
+    }
+    const p = S.subjectRoomPlan;
+    if (!p) {
+      add(UI.body, button('Comparar com o EduPage', 'planSubjectRooms', 'secondary', locked()));
+      return;
+    }
+    const pending = p.unmatchedRows.length + Object.keys(p.unresolvedRooms).length;
+    const show = function (ids) {
+      return ids.map(function (x) { return x === NORMAL_MARKER ? '· Normal:' : (p.roomShort[x] || x); }).join(' ');
+    };
+    add(UI.body, kpis([
+      [p.toUpdate.length, 'a gravar', p.toUpdate.length ? 'warn' : 'ok'],
+      [p.items.length - p.defaults, 'casadas'],
+      [p.defaults, 'salas comuns'],
+      [pending, 'pendências', pending ? 'warn' : 'ok']
+    ]));
+    if (pending) {
+      const c = el('div', 'callout');
+      c.appendChild(el('span', null, pending + ' linha(s) ou sala(s) sem par. Resolva antes de gravar ou elas ficam de fora.'));
+      c.appendChild(button('Resolver…', 'openResolver', 'secondary', locked()));
+      add(UI.body, c);
+    }
+    add(UI.body,
+      fold('Plano', p.items.length, function (c) {
+        c.appendChild(table(['Disciplina', 'Salas (Ótima · Normal)', ''], p.items.map(function (it) {
+          return { cls: it.same ? 'mute' : null, cells: [it.name, show(it.after),
+            { node: el('span', 'tag' + (it.same ? '' : ' new'), it.same ? 'igual' : (it.isDefault ? 'comuns' : 'nova')) }] };
+        }), ['40%', '46%', '14%']));
+      }),
+      fold('Inconsistências', p.issues.length, function (c) { c.appendChild(list(p.issues)); }));
+    add(UI.body, p.toUpdate.length
+      ? button('Gravar salas de ' + p.toUpdate.length + ' disciplina(s)', 'assignRooms', 'primary', locked())
+      : el('div', 'done', '✓ Salas já estão como no CSV'));
+    const manualCount = Object.keys(S.manualMap.subjects).length + Object.keys(S.manualMap.rooms).length;
+    add(UI.body, links([
+      ['Comparar de novo', 'planSubjectRooms', null, locked()],
+      p.issues.length ? ['Copiar inconsistências', 'issuesCopy'] : null,
+      manualCount ? ['Limpar ' + manualCount + ' casamento(s) manual(is)', 'clearManual', null, locked()] : null,
+      S.subjectRoomsBackup ? ['Desfazer salas', 'undoAssignRooms', 'danger', locked()] : null
+    ]));
+  }
+
+  // ---------------------------------------------------------------- resolver modal
+
+  /**
+   * Open the "Resolver pendências" modal for the current subject-room plan. Built once per
+   * opening (not on every render) so the operator's selections are not reset.
+   */
+  function openResolver() {
+    const p = S.subjectRoomPlan;
+    if (!p) return;
+    closeResolver();
+    const overlay = el('div', 'overlay');
+    overlay.id = 'resolver';
+    const box = el('div', 'modal');
+    const head = el('div', 'mh');
+    head.appendChild(el('h3', null, 'Resolver pendências'));
+    const x = button('×', 'resolverClose', 'icon');
+    x.title = 'Fechar';
+    head.appendChild(x);
+    box.appendChild(head);
+    const body = el('div', 'mb');
+    body.appendChild(el('p', 'lede', 'Sugestões vêm marcadas em azul; revise. As escolhas ficam salvas para "' + S.docName +
+      '" e só vão para o EduPage quando você gravar as salas.'));
+    const defaults = {};
+    p.defaultIds.forEach(function (id) { defaults[id] = true; });
+
+    body.appendChild(el('h4', null, 'Linhas do CSV sem disciplina · ' + p.unmatchedRows.length));
+    if (!p.unmatchedRows.length) body.appendChild(el('div', 'empty', 'Nenhuma.'));
+    p.unmatchedRows.forEach(function (row) {
+      const prefix = row.key.split(' - ')[0];
+      const line = el('div', 'rrow');
+      const lab = el('div', 'rlabel', row.key);
+      lab.appendChild(el('small', null, row.label.replace(/^.*\(/, '(')));
+      line.appendChild(lab);
+      const sel = document.createElement('select');
+      sel.setAttribute('data-kind', 'subject');
+      sel.setAttribute('data-key', matchKey(row.key));
+      sel.appendChild(new Option('— sem par —', ''));
+      sel.appendChild(new Option('Ignorar esta linha', SKIP));
+      const sameCourse = p.subjects.filter(function (s) { return s.name.split(' - ')[0].split('/').indexOf(prefix) !== -1; });
+      const others = p.subjects.filter(function (s) { return sameCourse.indexOf(s) === -1; });
+      [['Mesmo curso/ano', sameCourse], ['Outras', others]].forEach(function (g) {
+        if (!g[1].length) return;
+        const og = document.createElement('optgroup');
+        og.label = g[0];
+        g[1].slice().sort(function (a, b) { return a.name.localeCompare(b.name); }).forEach(function (s) {
+          og.appendChild(new Option(s.name + (s.id === row.hintId ? '  (sugestão)' : '') + (defaults[s.id] ? '  • sem linha' : ''), s.id));
+        });
+        sel.appendChild(og);
+      });
+      const chosen = S.manualMap.subjects[matchKey(row.key)];
+      const chosenRow = chosen && chosen !== SKIP ? p.subjects.find(function (s) { return matchKey(s.name) === matchKey(chosen); }) : null;
+      sel.value = chosen === SKIP ? SKIP : (chosenRow ? chosenRow.id : (row.hintId || ''));
+      if (!chosen && row.hintId) sel.className = 'sugg';
+      line.appendChild(sel);
+      body.appendChild(line);
+    });
+
+    const roomShorts = Object.keys(p.unresolvedRooms);
+    body.appendChild(el('h4', null, 'Salas não encontradas · ' + roomShorts.length));
+    if (!roomShorts.length) body.appendChild(el('div', 'empty', 'Nenhuma.'));
+    roomShorts.forEach(function (sh) {
+      const line = el('div', 'rrow');
+      const lab = el('div', 'rlabel', sh);
+      lab.appendChild(el('small', null, p.unresolvedRooms[sh]));
+      line.appendChild(lab);
+      const sel = document.createElement('select');
+      sel.setAttribute('data-kind', 'room');
+      sel.setAttribute('data-key', normalizeText(sh));
+      sel.appendChild(new Option('— sem par —', ''));
+      sel.appendChild(new Option('Ignorar esta sala', SKIP));
+      p.classrooms.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }).forEach(function (c) {
+        sel.appendChild(new Option(c.short + ' — ' + c.name, c.id));
+      });
+      const chosenRoom = S.manualMap.rooms[normalizeText(sh)];
+      const roomRow = chosenRoom && chosenRoom !== SKIP ? p.classrooms.find(function (c) { return normalizeText(c.short) === normalizeText(chosenRoom); }) : null;
+      sel.value = chosenRoom === SKIP ? SKIP : (roomRow ? roomRow.id : '');
+      line.appendChild(sel);
+      body.appendChild(line);
+    });
+
+    const def = p.subjects.filter(function (s) { return defaults[s.id]; });
+    add(body, fold('Disciplinas sem linha no CSV (recebem salas comuns)', def.length, function (c) {
+      c.appendChild(list(def.map(function (s) { return s.name; })));
+    }));
+    box.appendChild(body);
+    const foot = el('div', 'mf');
+    foot.appendChild(button('Cancelar', 'resolverClose', 'ghost'));
+    const ok = button('Aplicar', 'resolverApply', 'primary');
+    ok.style.width = 'auto';
+    foot.appendChild(ok);
+    box.appendChild(foot);
+    overlay.appendChild(box);
+    overlay.addEventListener('click', function (ev) { if (ev.target === overlay) closeResolver(); });
+    UI.shadow.appendChild(overlay);
+    S.resolverOpen = true;
+  }
+
+  /** Remove the resolver modal, if open. */
+  function closeResolver() {
+    const old = UI.shadow && UI.shadow.getElementById('resolver');
+    if (old) old.remove();
+    S.resolverOpen = false;
+  }
+
+  /** Read the modal selections into the manual map, persist it and re-plan. */
+  function applyResolver() {
+    const p = S.subjectRoomPlan;
+    const sels = UI.shadow.querySelectorAll('#resolver select');
+    Array.prototype.forEach.call(sels, function (sel) {
+      const isRoom = sel.getAttribute('data-kind') === 'room';
+      const bucket = isRoom ? S.manualMap.rooms : S.manualMap.subjects;
+      const key = sel.getAttribute('data-key');
+      let value = sel.value;
+      if (value && value !== SKIP) {
+        const row = isRoom ? p.classrooms.find(function (c) { return c.id === value; }) : p.subjects.find(function (s) { return s.id === value; });
+        value = row ? (isRoom ? row.short : row.name) : '';
+      }
+      if (value) bucket[key] = value;
+      else delete bucket[key];
+    });
+    saveManualMap();
+    closeResolver();
+    return planSubjectRooms();
   }
 
   /** Copy text to the clipboard, with a textarea fallback. */
