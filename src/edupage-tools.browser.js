@@ -9,9 +9,9 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: one tab per tool (Professores · Disciplinas). Each tab is file → numbers →
- * one primary action; lists and warnings are collapsed; confirmations and messages
- * live in the footer. Loading a file runs the read-only comparison automatically.
+ * Layout: one tab per tool (Professores · Disciplinas · Salas). Each tab is file → numbers →
+ * one primary action; lists and warnings are collapsed; confirmations and messages live in
+ * the footer. Loading a file runs the read-only comparison automatically.
  *
  * Tools
  * -----
@@ -28,6 +28,9 @@
  *    one word, plus Roman numerals, no accents; prefix = course + year of the turma), then sets
  *    `constraints.distributionlevel = "off"` (no weekly distribution). Skips names
  *    that already exist; preview + confirm + verify + undo.
+ * 4. Salas (CSV "Alocação Salas de Aula - Salas"): adds one `classrooms` row per real room —
+ *    name "<Bloco> - <Sala>", short "Abreviação". Aggregation rows ("Agrega …") are not created;
+ *    they are expanded into their member rooms for the subject-room mapping.
  *
  * Safety (AGENTS.md §2)
  * ---------------------
@@ -79,6 +82,9 @@
     csv: null,
     subjectPlan: null,
     createdSubjects: null,
+    roomsCsv: null,
+    roomPlan: null,
+    createdRooms: null,
     tab: 'teachers'
   };
 
@@ -885,6 +891,229 @@
     }
   }
 
+  // ---------------------------------------------------------------- rooms (CSV "Alocação Salas de Aula - Salas")
+
+  /**
+   * CSV with a header in its first row -> array of {header: value}.
+   * @param {string} text
+   * @returns {object[]}
+   */
+  function csvObjects(text) {
+    const rows = parseCsv(text).filter(function (r) { return r.some(function (c) { return String(c).trim(); }); });
+    if (!rows.length) return [];
+    const header = rows[0].map(function (h) { return String(h).replace(/\s+/g, ' ').trim(); });
+    return rows.slice(1).map(function (r) {
+      const o = {};
+      header.forEach(function (h, i) { o[h] = String(r[i] == null ? '' : r[i]).replace(/\s+/g, ' ').trim(); });
+      return o;
+    });
+  }
+
+  /** Trailing integer of a room abbreviation ("S01" -> 1, "Lab 7" -> 7, "S04(U)" -> 4). */
+  function trailingNumber(short) {
+    const m = String(short).match(/(\d+)\D*$/);
+    return m ? Number(m[1]) : null;
+  }
+
+  /**
+   * Expand an aggregation ("Agrega salas 1, 2, 3") into real room abbreviations.
+   * Numbers match the trailing number of a room in the same block (any block when the
+   * aggregation has none); "salas"/"labs" restricts to rooms named "Sala…"/"Laboratório…";
+   * uppercase words ("CAD") match that word in the abbreviation. Every token must match
+   * exactly one room, else it is reported.
+   * @param {object} agg aggregation row
+   * @param {object[]} realRooms non-aggregation rows
+   * @returns {{shorts:string[], problems:string[]}}
+   */
+  function expandAggregation(agg, realRooms) {
+    const text = agg.obs.replace(/^agrega\s*/i, '');
+    let scope = realRooms.filter(function (r) { return !agg.block || r.block === agg.block; });
+    if (/\bsalas?\b/i.test(text)) scope = scope.filter(function (r) { return /^Sala\b/i.test(r.sala); });
+    else if (/\blabs?\b/i.test(text)) scope = scope.filter(function (r) { return /^Laborat/i.test(r.sala); });
+    const tokens = text.split(/[\s,]+/).filter(Boolean);
+    const shorts = [];
+    const problems = [];
+    tokens.forEach(function (t) {
+      let hits = null;
+      if (/^\d+$/.test(t)) {
+        hits = scope.filter(function (r) { return trailingNumber(r.short) === Number(t); });
+      } else if (/^[A-Z]{2,}$/.test(t)) {
+        hits = scope.filter(function (r) { return new RegExp('\\b' + t + '\\b').test(r.short); });
+      }
+      if (!hits) return;
+      if (hits.length === 1) shorts.push(hits[0].short);
+      else problems.push('"' + agg.short + '": "' + t + '" casa com ' + hits.length + ' sala(s)');
+    });
+    if (!shorts.length) problems.push('"' + agg.short + '": não consegui expandir "' + agg.obs + '"');
+    return { shorts: shorts, problems: problems };
+  }
+
+  /**
+   * Parse the rooms sheet. Aggregation rows (Observações "Agrega …") are not rooms: they are
+   * expanded into the rooms they group, for use by the subject-room assignment.
+   * Room name: "<Bloco> - <Sala>" (just "<Sala>" without a block); short: "Abreviação".
+   * @param {string} text CSV
+   * @param {string} [source]
+   */
+  function parseRooms(text, source) {
+    const rows = csvObjects(text);
+    if (!rows.length || !('Sala' in rows[0]) || !('Abreviação' in rows[0])) {
+      throw new Error('cabeçalho esperado: Bloco, Sala, Abreviação, …, Observações');
+    }
+    const all = rows.filter(function (r) { return r['Sala'] && r['Abreviação']; }).map(function (r) {
+      return { block: r['Bloco'] || '', sala: r['Sala'], short: r['Abreviação'], obs: r['Observações'] || '' };
+    });
+    const isAgg = function (r) { return /^agrega\b/i.test(r.obs); };
+    const real = all.filter(function (r) { return !isAgg(r); });
+    const warnings = [];
+    const aggregations = {};
+    all.filter(isAgg).forEach(function (a) {
+      const ex = expandAggregation(a, real);
+      aggregations[a.short] = ex.shorts;
+      ex.problems.forEach(function (p) { warnings.push(p); });
+    });
+    const seen = {};
+    const rooms = [];
+    real.forEach(function (r) {
+      const key = normalizeText(r.short);
+      if (seen[key]) { warnings.push('Abreviação repetida no CSV: "' + r.short + '" (ignorada a segunda)'); return; }
+      seen[key] = true;
+      rooms.push({ name: (r.block ? r.block + ' - ' : '') + r.sala, short: r.short });
+    });
+    return { source: source || null, rooms: rooms, aggregations: aggregations, warnings: warnings };
+  }
+
+  /**
+   * Find the EduPage classroom for a CSV room: same abbreviation, or same "Bloco - Sala" name.
+   * Used by both room creation and subject-room assignment so they agree.
+   * @param {{name:string, short:string}} csvRoom
+   * @param {object[]} classrooms
+   * @returns {object|null}
+   */
+  function matchClassroom(csvRoom, classrooms) {
+    return classrooms.find(function (e) { return normalizeText(e.short) === normalizeText(csvRoom.short); }) ||
+      classrooms.find(function (e) { return normalizeText(e.name) === normalizeText(csvRoom.name); }) || null;
+  }
+
+  /** Plan room creation against the classrooms that already exist (same short or same name). */
+  async function planRooms() {
+    if (!S.roomsCsv) return;
+    S.busy = true;
+    render();
+    try {
+      const existing = (await fetchTables({ classrooms: ['id', 'name', 'short'] })).classrooms || [];
+      const items = S.roomsCsv.rooms.map(function (r) {
+        return { name: r.name, short: r.short, existing: matchClassroom(r, existing) };
+      });
+      S.roomPlan = { items: items, toCreate: items.filter(function (i) { return !i.existing; }) };
+      S.message = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao ler salas: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: add classrooms in chunks, then verify name + short of each new id. */
+  async function applyCreateRooms() {
+    const items = S.roomPlan.toCreate.slice();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Criando ' + items.length + ' sala(s)…' };
+    render();
+    const created = [];
+    try {
+      for (let i = 0; i < items.length; i += CHUNK) {
+        const chunk = items.slice(i, i + CHUNK);
+        const json = await send({ op: 'add', data: { table: 'classrooms',
+          rows: chunk.map(function (it) { return { name: it.name, short: it.short }; }) } });
+        const ids = (json.r && json.r.data) || [];
+        if (ids.length !== chunk.length) throw new Error('o EduPage devolveu ' + ids.length + ' id(s) para ' + chunk.length + ' sala(s)');
+        chunk.forEach(function (it, k) { created.push({ id: ids[k], name: it.name, short: it.short }); });
+      }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. ' + created.length + ' foram criadas antes do erro.' };
+    }
+    try {
+      const now = (await fetchTables({ classrooms: ['id', 'name', 'short'] })).classrooms || [];
+      const failed = created.filter(function (c) {
+        const row = now.find(function (r) { return r.id === c.id; });
+        const ok = !!row && row.name === c.name && row.short === c.short;
+        S.audit.push({ at: new Date().toISOString(), action: 'create-classroom', ttgpid: S.ttgpid, doc: S.docName,
+          classroomId: c.id, name: c.name, short: c.short, after: row || null, verifyOk: ok });
+        return !ok;
+      });
+      S.createdRooms = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName, classrooms: created };
+      if (created.length) downloadJson('audit-classrooms-created-' + fileStamp() + '.json', S.createdRooms);
+      if (!S.message || S.message.kind !== 'error') {
+        S.message = failed.length
+          ? { kind: 'error', text: 'Criadas, mas a conferência falhou para: ' + failed.map(function (f) { return f.short; }).join(', ') }
+          : { kind: 'ok', text: 'Pronto: ' + created.length + ' sala(s) criada(s) e conferidas relendo do EduPage.' };
+      }
+      S.roomPlan = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Criadas, mas não consegui conferir: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /**
+   * Confirmed: remove the classrooms created in this session. Refuses when a subject already
+   * lists one of them (removing a room also strips it from pools and cards).
+   */
+  async function undoCreateRooms() {
+    const ids = S.createdRooms.classrooms.map(function (c) { return c.id; });
+    S.busy = true;
+    render();
+    try {
+      const subs = (await fetchTables({ subjects: ['id', 'metaclassroomids'] })).subjects || [];
+      const used = subs.filter(function (s) { return (s.metaclassroomids || []).some(function (x) { return ids.indexOf(x) !== -1; }); });
+      if (used.length) {
+        S.message = { kind: 'error', text: 'Não desfiz: ' + used.length + ' disciplina(s) já usam essas salas.' };
+        return;
+      }
+      await send({ op: 'remove', data: { table: 'classrooms', ids: ids } });
+      const now = (await fetchTables({ classrooms: ['id'] })).classrooms || [];
+      const left = now.filter(function (r) { return ids.indexOf(r.id) !== -1; });
+      S.message = left.length
+        ? { kind: 'error', text: left.length + ' sala(s) continuam lá depois de desfazer.' }
+        : { kind: 'ok', text: 'Desfeito: ' + ids.length + ' sala(s) removida(s).' };
+      if (!left.length) S.createdRooms = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Read a rooms CSV chosen in its card. */
+  function onRoomFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = function () {
+      try {
+        const text = String(reader.result);
+        S.roomsCsv = parseRooms(text, file.name);
+        S.roomPlan = null;
+        S.message = null;
+      } catch (e) {
+        S.message = { kind: 'error', text: file.name + ': ' + e.message };
+        render();
+        return;
+      }
+      render();
+      // Read-only comparison right away, so the tab shows what would be created.
+      (async function () {
+        if (!S.gsh) return;
+        await planRooms();
+      })();
+    };
+    reader.readAsText(file, 'utf-8');
+  }
+
   // ---------------------------------------------------------------- files
 
   /** YYYYMMDD-HHMMSS for file names. */
@@ -919,7 +1148,8 @@
   /** Tabs, in workflow order. */
   const TABS = [
     { id: 'teachers', label: 'Professores' },
-    { id: 'subjects', label: 'Disciplinas' }
+    { id: 'subjects', label: 'Disciplinas' },
+    { id: 'rooms', label: 'Salas' }
   ];
 
   const CSS = [
@@ -1007,7 +1237,8 @@
       '<div class="foot" id="foot"></div>' +
       '</div>' +
       // Hidden file inputs, triggered by the visible buttons.
-      '<input type="file" id="fileDist" multiple accept=".csv,text/csv,.json,application/json" hidden>';
+      '<input type="file" id="fileDist" multiple accept=".csv,text/csv,.json,application/json" hidden>' +
+      '<input type="file" id="fileRooms" accept=".csv,text/csv" hidden>';
     UI.shadow = shadow;
     UI.panel = shadow.getElementById('panel');
     UI.hdr = shadow.getElementById('hdr');
@@ -1021,6 +1252,7 @@
       input.addEventListener('change', function () { handler(input.files); input.value = ''; });
     };
     bindFile('fileDist', function (files) { onCsvFiles(files); });
+    bindFile('fileRooms', function (files) { onRoomFile(files && files[0]); });
     shadow.addEventListener('click', function (ev) {
       const btn = ev.target.closest('[data-action]');
       if (btn && !btn.disabled) onAction(btn.getAttribute('data-action'), btn);
@@ -1086,7 +1318,8 @@
         S.confirm = null;
         const run = {
           apply: applyAllAvailable, undo: applyUndo,
-          createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects
+          createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects,
+          createRooms: applyCreateRooms, undoRooms: undoCreateRooms
         }[pending && pending.kind];
         return run ? run() : render();
       }
@@ -1111,6 +1344,13 @@
       case 'undoSubjects':
         return ask('undoSubjects', 'Apagar as ' + S.createdSubjects.subjects.length +
           ' disciplina(s) criadas agora? Só funciona se nenhuma aula usar elas.');
+      case 'planRooms':
+        S.message = null;
+        return planRooms();
+      case 'createRooms':
+        return ask('createRooms', 'Criar ' + S.roomPlan.toCreate.length + ' sala(s) em "' + S.docName + '"?');
+      case 'undoRooms':
+        return ask('undoRooms', 'Apagar as ' + S.createdRooms.classrooms.length + ' sala(s) criadas agora?');
       default:
         return null;
     }
@@ -1249,6 +1489,7 @@
   function tabBadge(id) {
     if (id === 'teachers') { const n = restrictedTeachers().length; return S.teachers.length ? [n || '✓', n ? 'warn' : 'ok'] : null; }
     if (id === 'subjects' && S.subjectPlan) { const n = S.subjectPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'rooms' && S.roomPlan) { const n = S.roomPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
     return null;
   }
 
@@ -1271,7 +1512,7 @@
     });
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, subjects: renderSubjectsTab })[S.tab]();
+    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms })[S.tab]();
     renderFooter();
   }
 
@@ -1371,6 +1612,43 @@
       ]));
   }
 
+  /** Tab "Salas": rooms CSV -> create classrooms. */
+  function renderRooms() {
+    add(UI.body, el('p', 'lede', 'Cria as salas da planilha como "Bloco - Sala". Agrupamentos não viram sala.'));
+    const R = S.roomsCsv;
+    add(UI.body, picker('fileRooms', 'Escolher CSV de salas…', R ? [shortFile(R.source) + ' · ' + R.rooms.length + ' salas'] : []));
+    if (!R) { add(UI.body, el('div', 'empty', 'Planilha "Alocação Salas de Aula - Salas".')); return; }
+    const p = S.roomPlan;
+    add(UI.body, kpis([
+      [p ? p.toCreate.length : '–', 'novas', p && p.toCreate.length ? 'warn' : (p ? 'ok' : null)],
+      [p ? p.items.length - p.toCreate.length : '–', 'já existem'],
+      [Object.keys(R.aggregations).length, 'agrupamentos']
+    ]));
+    if (p) {
+      add(UI.body, fold('Salas', p.items.length, function (c) {
+        c.appendChild(table(['Abrev.', 'Nome', ''], p.items.map(function (it) {
+          return { cls: it.existing ? 'mute' : null, cells: [{ text: it.short, cls: 'k' }, it.name,
+            { node: el('span', 'tag' + (it.existing ? '' : ' new'), it.existing ? 'existe' : 'nova') }] };
+        }), ['24%', '60%', '16%']));
+      }));
+    }
+    add(UI.body,
+      fold('Agrupamentos', Object.keys(R.aggregations).length, function (c) {
+        c.appendChild(table(['Agrupamento', 'Salas'], Object.keys(R.aggregations).map(function (k) {
+          return { cells: [{ text: k, cls: 'k' }, R.aggregations[k].join(', ')] };
+        }), ['32%', '68%']));
+      }),
+      fold('Avisos', R.warnings.length, function (c) { c.appendChild(list(R.warnings)); }, true));
+    if (!p) add(UI.body, button('Comparar com o EduPage', 'planRooms', 'secondary', locked()));
+    else add(UI.body, p.toCreate.length
+      ? button('Criar ' + p.toCreate.length + ' sala(s)', 'createRooms', 'primary', locked())
+      : el('div', 'done', '✓ Todas as salas já existem'));
+    add(UI.body, links([
+      p ? ['Comparar de novo', 'planRooms', null, locked()] : null,
+      S.createdRooms ? ['Desfazer criação', 'undoRooms', 'danger', locked()] : null
+    ]));
+  }
+
   /** Copy text to the clipboard, with a textarea fallback. */
   async function copyText(text, done) {
     try {
@@ -1410,6 +1688,7 @@
       parseDistribution: parseDistribution,
       subjectShort: subjectShort,
       turmaPrefix: turmaPrefix,
+      parseRooms: parseRooms
     };
     if (!S.gsh) {
       S.message = { kind: 'error', text: '__gsh não encontrado nesta página. Recarregue o editor e cole o script de novo.' };
