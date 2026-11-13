@@ -9,13 +9,25 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: one tab per tool (Professores). Each tab is numbers → one primary action;
- * lists and warnings are collapsed; confirmations and messages live in the footer.
+ * Layout: one tab per tool (Professores · Disciplinas). Each tab is file → numbers →
+ * one primary action; lists and warnings are collapsed; confirmations and messages
+ * live in the footer. Loading a file runs the read-only comparison automatically.
  *
  * Tools
  * -----
  * 1. Professores disponíveis: sets `teachers.timeoff` to `[[["1"]]]` (available in every
  *    period) for every teacher that has a blocked slot.
+ * 2. Distribuição (CSV): reads one or more "DISTRIBUIÇÃO DISCIPLINAS - Planejamento" exports
+ *    (merged into one batch) and returns
+ *    JSON {disciplina, turma, grupo?, professorS1, professorS2, totalPeriodosSemanais, duracaoEad}
+ *    from columns C, F, Q, V, AG, AJ. Read-only; never touches EduPage.
+ *    Column D "Turma conjunta A/B" binds rows of both courses with the same discipline name:
+ *    `turmaConjunta = {cursos, turmas, prefixo:"TSI1/ECA8"}` (lower year first).
+ * 3. Criar disciplinas: from that JSON, adds one `subjects` row per distinct (turma prefix,
+ *    discipline): name "ECA1 - Cálculo I", short "ECA1-CalI" (initials, or first 3 letters for
+ *    one word, plus Roman numerals, no accents; prefix = course + year of the turma), then sets
+ *    `constraints.distributionlevel = "off"` (no weekly distribution). Skips names
+ *    that already exist; preview + confirm + verify + undo.
  *
  * Safety (AGENTS.md §2)
  * ---------------------
@@ -64,6 +76,9 @@
     message: null,
     backup: null,
     audit: [],
+    csv: null,
+    subjectPlan: null,
+    createdSubjects: null,
     tab: 'teachers'
   };
 
@@ -300,6 +315,576 @@
     }
   }
 
+  // ---------------------------------------------------------------- CSV: distribuição de disciplinas
+
+  /**
+   * Columns read from the "DISTRIBUIÇÃO DISCIPLINAS - Planejamento" sheet export, by column
+   * letter. `expect` must match the header cell; a mismatch is reported as a warning.
+   */
+  const DIST_COLUMNS = [
+    { key: 'disciplina', col: 'C', expect: /^Disciplina$/ },
+    { key: 'turmaGrupo', col: 'F', expect: /^Turma\s*\/\s*Grupo$/ },
+    { key: 'professorS1', col: 'Q', expect: /^Professor \(S1\)/ },
+    { key: 'professorS2', col: 'V', expect: /^Professor \(S2\)/ },
+    { key: 'totalPeriodosSemanais', col: 'AG', expect: /^Total de Per[ií]odos semanais/ },
+    { key: 'duracaoEad', col: 'AJ', expect: /Per[ií]odos semanais EAD/ }
+  ];
+
+  /**
+   * Parse RFC 4180 CSV (quoted fields, "" escapes, newlines inside quotes).
+   * @param {string} text
+   * @returns {string[][]}
+   */
+  function parseCsv(text) {
+    const rows = [];
+    let row = [];
+    let field = '';
+    let quoted = false;
+    const s = String(text).replace(/^﻿/, '');
+    for (let i = 0; i < s.length; i += 1) {
+      const ch = s[i];
+      if (quoted) {
+        if (ch === '"' && s[i + 1] === '"') { field += '"'; i += 1; }
+        else if (ch === '"') quoted = false;
+        else field += ch;
+      } else if (ch === '"') {
+        quoted = true;
+      } else if (ch === ',') {
+        row.push(field); field = '';
+      } else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && s[i + 1] === '\n') i += 1;
+        row.push(field); rows.push(row); row = []; field = '';
+      } else {
+        field += ch;
+      }
+    }
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    return rows;
+  }
+
+  /** Spreadsheet column letter ("A", "AG") -> 0-based index. */
+  function colIndex(letters) {
+    return letters.toUpperCase().split('').reduce(function (n, c) { return n * 26 + (c.charCodeAt(0) - 64); }, 0) - 1;
+  }
+
+  /**
+   * pt-BR number ("7,00", "4,0", "2") -> Number, or null when not a plain number.
+   * @param {string} value
+   * @returns {number|null}
+   */
+  function parseNumberPt(value) {
+    const v = String(value == null ? '' : value).trim();
+    if (!/^-?\d+(,\d+)?$/.test(v)) return null;
+    return Number(v.replace(',', '.'));
+  }
+
+  /** EAD duration: the cell value when it is an integer ("1", "1,0"), else 0 ("1,6", "8s", ""). */
+  function eadDuration(value) {
+    const n = parseNumberPt(value);
+    return n !== null && Number.isInteger(n) ? n : 0;
+  }
+
+  /**
+   * Discipline name without the curriculum prefix:
+   * "Matriz 451/2024-1 - Física - Mecânica" -> "Física - Mecânica".
+   * @param {string} value
+   * @returns {string}
+   */
+  function disciplineName(value) {
+    return String(value).replace(/^Matriz\s+\S+\s+-\s+/i, '').trim();
+  }
+
+  /**
+   * Split "INF-1AM/G1" into {turma:"INF-1AM", grupo:"G1"}; grupo is omitted when absent.
+   * @param {string|null} value
+   * @returns {{turma:string|null, grupo?:string}}
+   */
+  function splitTurmaGrupo(value) {
+    const v = textOrNull(value);
+    if (!v) return { turma: null };
+    const idx = v.indexOf('/');
+    if (idx === -1) return { turma: v };
+    const out = { turma: v.slice(0, idx).trim() || null };
+    const grupo = v.slice(idx + 1).trim();
+    if (grupo) out.grupo = grupo;
+    return out;
+  }
+
+  /** Trimmed cell, or null when empty. */
+  function textOrNull(value) {
+    const v = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+    return v ? v : null;
+  }
+
+  /**
+   * Extract the important fields of every discipline row.
+   * Rows without "Disciplina" (formula filler rows) are skipped and counted.
+   * @param {string} text CSV content
+   * @param {string} [source] file name, echoed in the output
+   * @returns {{source:string|null, headerRow:number, total:number, skippedRows:number,
+   *   warnings:string[], disciplinas:object[]}}
+   */
+  function parseDistribution(text, source) {
+    const rows = parseCsv(text);
+    const cIdx = colIndex('C');
+    const headerIdx = rows.findIndex(function (r) { return String(r[cIdx] || '').trim() === 'Disciplina'; });
+    if (headerIdx === -1) throw new Error('cabeçalho não encontrado (nenhuma linha com "Disciplina" na coluna C)');
+    const header = rows[headerIdx];
+    const warnings = [];
+    DIST_COLUMNS.forEach(function (c) {
+      const h = String(header[colIndex(c.col)] || '').replace(/\s+/g, ' ').trim();
+      if (!c.expect.test(h)) warnings.push('Coluna ' + c.col + ' (' + c.key + ') tem o cabeçalho "' + h + '", não o esperado.');
+    });
+    const disciplinas = [];
+    let skipped = 0;
+    for (let i = headerIdx + 1; i < rows.length; i += 1) {
+      const r = rows[i];
+      const disciplina = textOrNull(r[cIdx]);
+      if (!disciplina) { skipped += 1; continue; }
+      const totalRaw = r[colIndex('AG')];
+      const total = parseNumberPt(totalRaw);
+      if (total === null) warnings.push('Linha ' + (i + 1) + ': total de períodos "' + totalRaw + '" não é número.');
+      const tg = splitTurmaGrupo(r[colIndex('F')]);
+      if (!tg.turma || !/^[A-Z]+-\d+[A-Z]+$/.test(tg.turma)) {
+        warnings.push('Linha ' + (i + 1) + ': turma "' + (tg.turma || '') + '" incompleta na planilha.');
+      }
+      const item = { disciplina: disciplineName(disciplina), turma: tg.turma };
+      if (tg.grupo) item.grupo = tg.grupo;
+      // Column D "Turma conjunta ECA/TSI": the pair is bound later by bindJointClasses().
+      const joint = String(r[colIndex('D')] || '').match(/turma\s+conjunta\s+([A-Za-z]+)\s*\/\s*([A-Za-z]+)/i);
+      if (joint) item.turmaConjunta = { cursos: [joint[1].toUpperCase(), joint[2].toUpperCase()] };
+      disciplinas.push(Object.assign(item, {
+        professorS1: textOrNull(r[colIndex('Q')]),
+        professorS2: textOrNull(r[colIndex('V')]),
+        totalPeriodosSemanais: total,
+        duracaoEad: eadDuration(r[colIndex('AJ')])
+      }));
+    }
+    return {
+      source: source || null,
+      headerRow: headerIdx + 1,
+      total: disciplinas.length,
+      skippedRows: skipped,
+      warnings: warnings,
+      disciplinas: disciplinas
+    };
+  }
+
+  /**
+   * Accept a previously exported distribution JSON ({disciplinas:[…]} or a bare array).
+   * @param {string} text
+   * @param {string} source
+   */
+  function distributionFromJson(text, source) {
+    const data = JSON.parse(text);
+    const list = Array.isArray(data) ? data : data && data.disciplinas;
+    if (!Array.isArray(list)) throw new Error('JSON sem lista "disciplinas"');
+    const bad = list.filter(function (d) { return !d || typeof d.disciplina !== 'string' || !d.disciplina.trim(); });
+    if (bad.length) throw new Error(bad.length + ' item(ns) sem "disciplina"');
+    return { source: source, headerRow: null, total: list.length, skippedRows: 0,
+      warnings: (data && data.warnings) || [], disciplinas: list };
+  }
+
+  /** Read one File as UTF-8 text. */
+  function readText(file) {
+    return new Promise(function (resolve, reject) {
+      const reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result)); };
+      reader.onerror = function () { reject(new Error('não consegui ler o arquivo')); };
+      reader.readAsText(file, 'utf-8');
+    });
+  }
+
+  /**
+   * Merge several parsed distributions into one batch. Warnings are prefixed with their file.
+   * @param {object[]} parts outputs of parseDistribution / distributionFromJson
+   * @returns {object}
+   */
+  function mergeDistributions(parts) {
+    if (parts.length === 1) return parts[0];
+    return {
+      source: parts.length + ' arquivos',
+      files: parts.map(function (p) { return { source: p.source, total: p.total, warnings: p.warnings.length }; }),
+      headerRow: null,
+      total: parts.reduce(function (n, p) { return n + p.total; }, 0),
+      skippedRows: parts.reduce(function (n, p) { return n + p.skippedRows; }, 0),
+      warnings: [].concat.apply([], parts.map(function (p) {
+        return p.warnings.map(function (w) { return p.source + ': ' + w; });
+      })),
+      disciplinas: [].concat.apply([], parts.map(function (p) { return p.disciplinas; }))
+    };
+  }
+
+  /**
+   * Bind "Turma conjunta A/B" rows: rows of courses A and B with the same discipline name are
+   * one joint class. Each bound row gets
+   *   turmaConjunta = {cursos:[A,B], turmas:[…both turmas…], prefixo:"TSI1/ECA8"}
+   * (prefix order: lower year first, then the label order). A row whose partner is missing
+   * keeps {cursos, turmas:[own]} without `prefixo` and gets a warning — it must not be created
+   * as a single-course subject.
+   * @param {object} dist distribution (mutated)
+   * @returns {object} dist
+   */
+  function bindJointClasses(dist) {
+    const groups = {};
+    dist.disciplinas.forEach(function (d) {
+      if (!d.turmaConjunta) return;
+      const key = matchKey(d.disciplina) + '|' + d.turmaConjunta.cursos.join('/');
+      (groups[key] = groups[key] || []).push(d);
+    });
+    Object.keys(groups).forEach(function (key) {
+      const rows = groups[key];
+      const cursos = rows[0].turmaConjunta.cursos;
+      const prefixByCourse = {};
+      const turmas = [];
+      let conflict = false;
+      rows.forEach(function (d) {
+        const prefix = turmaPrefix(d.turma);
+        const course = prefix ? prefix.replace(/\d+$/, '') : null;
+        if (d.turma && turmas.indexOf(d.turma) === -1) turmas.push(d.turma);
+        if (!course || cursos.indexOf(course) === -1) { conflict = true; return; }
+        if (prefixByCourse[course] && prefixByCourse[course] !== prefix) conflict = true;
+        prefixByCourse[course] = prefix;
+      });
+      const complete = !conflict && cursos.every(function (c) { return prefixByCourse[c]; });
+      let prefixo = null;
+      if (complete) {
+        prefixo = cursos.map(function (c, i) { return { p: prefixByCourse[c], year: Number(prefixByCourse[c].replace(/^\D+/, '')), i: i }; })
+          .sort(function (a, b) { return a.year - b.year || a.i - b.i; })
+          .map(function (x) { return x.p; }).join('/');
+      } else {
+        dist.warnings.push('Turma conjunta ' + cursos.join('/') + ' "' + rows[0].disciplina + '" (' + turmas.join(', ') +
+          '): ' + (conflict ? 'turmas inconsistentes' : 'par não encontrado nos arquivos carregados') + ' — não será criada.');
+      }
+      rows.forEach(function (d) {
+        d.turmaConjunta = { cursos: cursos, turmas: turmas.slice() };
+        if (prefixo) d.turmaConjunta.prefixo = prefixo;
+      });
+    });
+    return dist;
+  }
+
+  /**
+   * Read one or more CSV (or exported JSON) files and store the merged distribution.
+   * Fails closed: if any file cannot be parsed, nothing is loaded.
+   * @param {FileList|File[]} files
+   */
+  async function onCsvFiles(files) {
+    const list = Array.prototype.slice.call(files || []);
+    if (!list.length) return;
+    S.subjectPlan = null;
+    const parts = [];
+    const errors = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const file = list[i];
+      try {
+        const text = await readText(file);
+        parts.push(/\.json$/i.test(file.name) ? distributionFromJson(text, file.name) : parseDistribution(text, file.name));
+      } catch (e) {
+        errors.push(file.name + ': ' + e.message);
+      }
+    }
+    if (errors.length) {
+      S.csv = null;
+      S.message = { kind: 'error', text: 'Nada carregado. ' + errors.join(' · ') };
+    } else {
+      S.csv = bindJointClasses(mergeDistributions(parts));
+      S.message = null;
+    }
+    render();
+    // Read-only comparison right away, so the tab shows what would be created.
+    if (S.csv && S.gsh) await planSubjects();
+  }
+
+  // ---------------------------------------------------------------- subjects from the distribution JSON
+
+  /** `constraints.distributionlevel` for created subjects ("off" = no weekly distribution). */
+  const SUBJECT_DISTRIBUTION = 'off';
+
+  /** Portuguese connectors that do not count as words in an abbreviation. */
+  const STOPWORDS = ['a', 'à', 'ao', 'aos', 'as', 'às', 'o', 'os', 'e', 'de', 'da', 'das', 'do', 'dos',
+    'em', 'na', 'nas', 'no', 'nos', 'para', 'por', 'com', 'um', 'uma', 'seu', 'seus', 'sua', 'suas'];
+
+  /** True for an uppercase Roman numeral token (I, II, IV, IX, …). */
+  function isRoman(token) {
+    return /^(?=[IVXLCDM]+$)M{0,3}(CM|CD|D?C{0,3})(XC|XL|L?X{0,3})(IX|IV|V?I{0,3})$/.test(token);
+  }
+
+  /**
+   * Subject abbreviation.
+   * - Several words: first letter of each word ("Eletrônica Digital" -> "ED").
+   * - One word: its first three letters ("Eletromagnetismo" -> "Ele").
+   * - Roman numerals do not count as words and are appended ("Educação Física I" -> "EFI",
+   *   "Matemática II" -> "MatII").
+   * - Connectors (de, da, à, e, para, …) and punctuation are ignored; "Pré-Cálculo" is one word.
+   * - Accents are removed ("Cálculo I" -> "CalI").
+   * @param {string} name
+   * @returns {string}
+   */
+  function subjectShort(name) {
+    const tokens = String(name).split(/\s+/)
+      .map(function (t) { return t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''); })
+      .filter(Boolean);
+    const romans = tokens.filter(isRoman);
+    const words = tokens.filter(function (t) {
+      return !isRoman(t) && STOPWORDS.indexOf(t.toLowerCase()) === -1;
+    });
+    let base;
+    if (words.length === 1) {
+      const letters = words[0].replace(/[^\p{L}\p{N}]/gu, '');
+      // An all-caps word is already an acronym ("TCC I" -> "TCCI").
+      base = /^\p{Lu}{2,}$/u.test(letters)
+        ? letters
+        : letters.charAt(0).toUpperCase() + letters.slice(1, 3).toLowerCase();
+    } else {
+      base = words.map(function (w) { return w.charAt(0).toUpperCase(); }).join('');
+    }
+    // Abbreviations carry no accents ("Cálculo I" -> "CalI").
+    return (base + romans.join('')).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+
+  /** Accent-insensitive lowercase for name matching. */
+  function normalizeText(value) {
+    return String(value == null ? '' : value).normalize('NFD').replace(/[̀-ͯ]/g, '')
+      .toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Tolerant comparison key for subject names: no case, accents, punctuation ("," "_" ":" "-")
+   * or connectors ("e", "os", "de", …). "Automação, Hidráulica e Pneumática" and
+   * "Automação Hidráulica e Pneumática" share a key; Roman numerals are kept, so "I" ≠ "II".
+   * @param {string} value
+   * @returns {string}
+   */
+  function matchKey(value) {
+    return normalizeText(value).replace(/[^a-z0-9]+/g, ' ').split(' ').filter(function (w) {
+      return w && STOPWORDS_PLAIN.indexOf(w) === -1;
+    }).join(' ');
+  }
+
+  /** STOPWORDS without accents, for matchKey. */
+  const STOPWORDS_PLAIN = STOPWORDS.map(function (w) { return normalizeText(w); });
+
+  /**
+   * Index rows by matchKey(name). Lookups return a row only when the key is unique,
+   * so a tolerant match never picks one of two candidates at random.
+   * @param {object[]} rows
+   * @param {function(object):string} nameOf
+   */
+  function keyIndex(rows, nameOf) {
+    const map = {};
+    rows.forEach(function (r) { const k = matchKey(nameOf(r)); (map[k] = map[k] || []).push(r); });
+    return {
+      get: function (name) { const hit = map[matchKey(name)]; return hit && hit.length === 1 ? hit[0] : null; },
+      count: function (name) { return (map[matchKey(name)] || []).length; },
+      add: function (name, row) { const k = matchKey(name); if (!map[k]) map[k] = [row]; }
+    };
+  }
+
+  /** Dice similarity of character bigrams (0..1) between two match keys. */
+  function similarity(a, b) {
+    const grams = function (x) { const out = {}; for (let i = 0; i < x.length - 1; i += 1) { const g = x.substr(i, 2); out[g] = (out[g] || 0) + 1; } return out; };
+    const ga = grams(a), gb = grams(b);
+    let inter = 0, total = 0;
+    Object.keys(ga).forEach(function (g) { total += ga[g]; if (gb[g]) inter += Math.min(ga[g], gb[g]); });
+    Object.keys(gb).forEach(function (g) { total += gb[g]; });
+    return total ? (2 * inter) / total : 0;
+  }
+
+  /**
+   * Closest subject name with the same prefix ("ECA3 - …"), for a suggestion only — never
+   * applied automatically.
+   * @returns {object|null} subject row
+   */
+  function suggestSubject(name, subjects) {
+    const prefix = String(name).split(' - ')[0];
+    const target = matchKey(String(name).slice(prefix.length));
+    let best = null, score = 0;
+    subjects.forEach(function (s) {
+      const parts = String(s.name).split(' - ');
+      if (parts[0].split('/').indexOf(prefix) === -1) return;
+      const sc = similarity(target, matchKey(parts.slice(1).join(' - ')));
+      if (sc > score) { score = sc; best = s; }
+    });
+    return score >= 0.75 ? best : null;
+  }
+
+  /**
+   * Course + year prefix of a turma, without the shift letters:
+   * "ECA-1AN" -> "ECA1", "INF-1AM" -> "INF1", "ECA-5" -> "ECA5". Null when there is no year
+   * ("ECA--", "TSI--AN").
+   * @param {string|null} turma
+   * @returns {string|null}
+   */
+  function turmaPrefix(turma) {
+    const m = String(turma || '').trim().match(/^([A-Za-z]+)-(\d+)/);
+    return m ? m[1].toUpperCase() + m[2] : null;
+  }
+
+  /**
+   * Plan: one subject per distinct (turma prefix, discipline name), with its abbreviation and whether a
+   * subject with the same name (accent/case-insensitive) already exists in the document.
+   */
+  async function planSubjects() {
+    if (!S.csv || !S.csv.disciplinas.length) return;
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Lendo as disciplinas que já existem no EduPage…' };
+    render();
+    try {
+      const existing = (await fetchTables({ subjects: ['id', 'name', 'short'] })).subjects || [];
+      const byKey = keyIndex(existing, function (s) { return s.name; });
+      const seen = {};
+      const items = [];
+      const skipped = [];
+      S.csv.disciplinas.forEach(function (d) {
+        const tc = d.turmaConjunta;
+        if (tc && !tc.prefixo) {
+          skipped.push(d.disciplina + ' (turma conjunta ' + tc.cursos.join('/') + ' sem par)');
+          return;
+        }
+        const prefix = tc ? tc.prefixo : turmaPrefix(d.turma);
+        if (!prefix) {
+          skipped.push(d.disciplina + ' (turma "' + (d.turma || '') + '")');
+          return;
+        }
+        // "ECA1 - Cálculo I" / "ECA1-CalI"
+        const name = prefix + ' - ' + d.disciplina;
+        const key = matchKey(name);
+        if (seen[key]) return;
+        seen[key] = true;
+        const hit = byKey.get(name);
+        // Joint class: the single-course subjects ("TSI1 - …", "ECA8 - …") would be duplicates.
+        const separate = tc ? prefix.split('/').map(function (p) { return byKey.get(p + ' - ' + d.disciplina); })
+          .filter(Boolean).map(function (x) { return x.id + ' "' + x.name + '"'; }) : [];
+        items.push({ name: name, short: prefix + '-' + subjectShort(d.disciplina),
+          existingId: hit ? hit.id : null, existingShort: hit ? hit.short : null,
+          joint: !!tc, separate: separate });
+      });
+      const shortCount = {};
+      items.forEach(function (it) { shortCount[it.short] = (shortCount[it.short] || 0) + 1; });
+      S.subjectPlan = {
+        separateDuplicates: items.filter(function (it) { return it.separate && it.separate.length; })
+          .map(function (it) { return it.name + ' ← já existem separadas: ' + it.separate.join(', '); }),
+        items: items,
+        toCreate: items.filter(function (it) { return !it.existingId; }),
+        duplicateShorts: Object.keys(shortCount).filter(function (k) { return shortCount[k] > 1; }),
+        skipped: skipped
+      };
+      S.message = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao ler disciplinas: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Ask for confirmation before creating the planned subjects. */
+  function askCreateSubjects() {
+    const n = S.subjectPlan ? S.subjectPlan.toCreate.length : 0;
+    if (!n) {
+      S.message = { kind: 'ok', text: 'Todas as disciplinas já existem no EduPage. Nada a criar.' };
+      return render();
+    }
+    S.confirm = {
+      kind: 'createSubjects',
+      text: 'Vai criar ' + n + ' disciplina(s) no horário "' + S.docName + '" (' + S.ttgpid + '). Confirmar?'
+    };
+    return render();
+  }
+
+  /** Confirmed: add subjects in chunks, then re-fetch and verify name + short of each new id. */
+  async function applyCreateSubjects() {
+    const items = S.subjectPlan.toCreate.slice();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Criando ' + items.length + ' disciplina(s)…' };
+    render();
+    const created = [];
+    try {
+      for (let i = 0; i < items.length; i += CHUNK) {
+        const chunk = items.slice(i, i + CHUNK);
+        const json = await send({ op: 'add', data: { table: 'subjects',
+          rows: chunk.map(function (it) { return { name: it.name, short: it.short }; }) } });
+        const ids = (json.r && json.r.data) || [];
+        if (ids.length !== chunk.length) {
+          throw new Error('o EduPage devolveu ' + ids.length + ' id(s) para ' + chunk.length + ' disciplina(s)');
+        }
+        chunk.forEach(function (it, k) { created.push({ id: ids[k], name: it.name, short: it.short }); });
+        // New subjects have no weekly distribution. Same payload the EduPage UI sends; the server
+        // merges the `constraints` subobject, so the other constraint keys are kept.
+        await send({ op: 'update', data: { table: 'subjects', rows: ids.map(function (id) {
+          return { id: id, constraints: { distributionlevel: SUBJECT_DISTRIBUTION } };
+        }) } });
+      }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. ' + created.length +
+        ' foram criadas antes do erro (veja "Desfazer criação").' };
+    }
+    try {
+      const now = (await fetchTables({ subjects: ['id', 'name', 'short', 'constraints'] })).subjects || [];
+      const byId = {};
+      now.forEach(function (s) { byId[s.id] = s; });
+      const failed = [];
+      created.forEach(function (c) {
+        const row = byId[c.id];
+        const ok = !!row && row.name === c.name && row.short === c.short &&
+          !!row.constraints && row.constraints.distributionlevel === SUBJECT_DISTRIBUTION;
+        if (!ok) failed.push(c.name);
+        S.audit.push({ at: new Date().toISOString(), action: 'create-subject', ttgpid: S.ttgpid, doc: S.docName,
+          subjectId: c.id, name: c.name, short: c.short, after: row || null, verifyOk: ok });
+      });
+      S.createdSubjects = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName, subjects: created };
+      if (created.length) downloadJson('audit-subjects-created-' + fileStamp() + '.json', S.createdSubjects);
+      if (!S.message || S.message.kind !== 'error') {
+        S.message = failed.length
+          ? { kind: 'error', text: 'Criadas, mas a conferência falhou para: ' + failed.join(', ') }
+          : { kind: 'ok', text: 'Pronto: ' + created.length + ' disciplina(s) criada(s), sem distribuição, e conferidas relendo do EduPage.' };
+      }
+      S.subjectPlan = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Criadas, mas não consegui conferir: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /**
+   * Confirmed: remove the subjects created in this session. Refuses when any lesson uses one,
+   * because removing a referenced subject also deletes its lessons (docs/api-behavior.md §7).
+   */
+  async function undoCreateSubjects() {
+    const ids = S.createdSubjects.subjects.map(function (s) { return s.id; });
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Desfazendo…' };
+    render();
+    try {
+      const lessons = (await fetchTables({ lessons: ['id', 'subjectid'] })).lessons || [];
+      const used = lessons.filter(function (l) { return ids.indexOf(l.subjectid) !== -1; });
+      if (used.length) {
+        S.message = { kind: 'error', text: 'Não desfiz: ' + used.length + ' aula(s) já usam essas disciplinas. ' +
+          'Apagar a disciplina apagaria essas aulas junto.' };
+        return;
+      }
+      await send({ op: 'remove', data: { table: 'subjects', ids: ids } });
+      const now = (await fetchTables({ subjects: ['id'] })).subjects || [];
+      const left = now.filter(function (s) { return ids.indexOf(s.id) !== -1; });
+      ids.forEach(function (id) {
+        S.audit.push({ at: new Date().toISOString(), action: 'undo-create-subject', ttgpid: S.ttgpid,
+          subjectId: id, verifyOk: !left.some(function (s) { return s.id === id; }) });
+      });
+      S.message = left.length
+        ? { kind: 'error', text: left.length + ' disciplina(s) continuam lá depois de desfazer.' }
+        : { kind: 'ok', text: 'Desfeito: ' + ids.length + ' disciplina(s) removida(s).' };
+      if (!left.length) S.createdSubjects = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
   // ---------------------------------------------------------------- files
 
   /** YYYYMMDD-HHMMSS for file names. */
@@ -333,7 +918,8 @@
 
   /** Tabs, in workflow order. */
   const TABS = [
-    { id: 'teachers', label: 'Professores' }
+    { id: 'teachers', label: 'Professores' },
+    { id: 'subjects', label: 'Disciplinas' }
   ];
 
   const CSS = [
@@ -379,6 +965,7 @@
     'th{position:sticky;top:0;background:#0c0e14;text-align:left;color:#6b7280;font-weight:500;padding:4px 6px;border-bottom:1px solid #1f2937}',
     'td{padding:4px 6px;border-bottom:1px solid #161b26;vertical-align:top;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     'td.k{color:#fde68a;font-weight:600}tr.mute td{color:#6b7280}',
+    '.tag{font-size:10.5px;padding:0 6px;border-radius:99px;background:#1f2937;color:#9ca3af}.tag.new{background:#0c1a33;color:#93c5fd}',
     'pre{margin:0;max-height:220px;overflow:auto;color:#a5f3fc;font:11px/1.45 ui-monospace,Menlo,monospace;white-space:pre-wrap}',
     'button{font:inherit;cursor:pointer}',
     '.primary{width:100%;padding:9px 12px;border-radius:9px;border:1px solid #b45309;background:#92400e;color:#fffbeb;font-weight:600;font-size:12.5px}',
@@ -418,7 +1005,9 @@
       '<div class="tabs" id="tabs"></div>' +
       '<div class="body" id="body"></div>' +
       '<div class="foot" id="foot"></div>' +
-      '</div>';
+      '</div>' +
+      // Hidden file inputs, triggered by the visible buttons.
+      '<input type="file" id="fileDist" multiple accept=".csv,text/csv,.json,application/json" hidden>';
     UI.shadow = shadow;
     UI.panel = shadow.getElementById('panel');
     UI.hdr = shadow.getElementById('hdr');
@@ -427,6 +1016,11 @@
     UI.tabs = shadow.getElementById('tabs');
     UI.body = shadow.getElementById('body');
     UI.foot = shadow.getElementById('foot');
+    const bindFile = function (id, handler) {
+      const input = shadow.getElementById(id);
+      input.addEventListener('change', function () { handler(input.files); input.value = ''; });
+    };
+    bindFile('fileDist', function (files) { onCsvFiles(files); });
     shadow.addEventListener('click', function (ev) {
       const btn = ev.target.closest('[data-action]');
       if (btn && !btn.disabled) onAction(btn.getAttribute('data-action'), btn);
@@ -490,7 +1084,10 @@
       case 'confirm': {
         const pending = S.confirm;
         S.confirm = null;
-        const run = { apply: applyAllAvailable, undo: applyUndo }[pending && pending.kind];
+        const run = {
+          apply: applyAllAvailable, undo: applyUndo,
+          createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects
+        }[pending && pending.kind];
         return run ? run() : render();
       }
       case 'cancel':
@@ -500,6 +1097,20 @@
         return S.backup && downloadJson('audit-teachers-timeoff-before-' + fileStamp() + '.json', S.backup);
       case 'audit':
         return downloadJson('audit-edupage-tools-' + fileStamp() + '.json', reportJson());
+      case 'csvCopy':
+        return copyText(JSON.stringify(S.csv, null, 2), 'JSON copiado.');
+      case 'csvDownload':
+        return S.csv && downloadJson(S.csv.files ? 'distribuicao-' + fileStamp() + '.json'
+          : String(S.csv.source || 'distribuicao.csv').replace(/\.csv$/i, '') + '.json', S.csv);
+      case 'planSubjects':
+        S.message = null;
+        return planSubjects();
+      case 'createSubjects':
+        S.message = null;
+        return askCreateSubjects();
+      case 'undoSubjects':
+        return ask('undoSubjects', 'Apagar as ' + S.createdSubjects.subjects.length +
+          ' disciplina(s) criadas agora? Só funciona se nenhuma aula usar elas.');
       default:
         return null;
     }
@@ -549,6 +1160,13 @@
     return d;
   }
 
+  /** Bullet list of strings. */
+  function list(items) {
+    const ul = el('ul');
+    items.forEach(function (x) { ul.appendChild(el('li', null, x)); });
+    return ul;
+  }
+
   /** Table with header; rows are arrays of cells ({text, cls} or string); rowCls(row) optional. */
   function table(head, rows, widths) {
     const t = el('table');
@@ -574,6 +1192,23 @@
     return t;
   }
 
+  /**
+   * File picker. Empty: one button. Loaded: the file chips plus a quiet "trocar" link.
+   * @param {string} inputId hidden <input type=file>
+   * @param {string} emptyLabel button text when nothing is loaded
+   * @param {string[]} chips what is loaded (empty = nothing)
+   */
+  function picker(inputId, emptyLabel, chips) {
+    const box = el('div', 'file');
+    if (!chips || !chips.length) {
+      box.appendChild(button(emptyLabel, 'pick:' + inputId, 'secondary', S.busy));
+      return box;
+    }
+    chips.forEach(function (c) { box.appendChild(el('span', 'chip', c)); });
+    box.appendChild(button('trocar', 'pick:' + inputId, 'link', S.busy));
+    return box;
+  }
+
   /** Small text-link actions. */
   function links(items) {
     const box = el('div', 'links');
@@ -581,9 +1216,26 @@
     return box.childNodes.length ? box : null;
   }
 
+  /** One "Avisos (N)" block with a small heading per non-empty group: [[title, items[]], …]. */
+  function warningsFold(groups) {
+    const used = groups.filter(function (g) { return g[1] && g[1].length; });
+    const total = used.reduce(function (n, g) { return n + g[1].length; }, 0);
+    return fold('Avisos', total, function (c) {
+      used.forEach(function (g) {
+        c.appendChild(el('div', 'lbl', g[0] + ' · ' + g[1].length));
+        c.appendChild(list(g[1]));
+      });
+    });
+  }
+
   /** Append non-null nodes. */
   function add(parent) {
     Array.prototype.slice.call(arguments, 1).forEach(function (n) { if (n) parent.appendChild(n); });
+  }
+
+  /** Short label for a distribution file ("…(EDIÇÃO) - INF.csv" -> "INF"). */
+  function shortFile(name) {
+    return String(name || '').replace(/^.* - /, '').replace(/\.(csv|json)$/i, '');
   }
 
   // ---------------------------------------------------------------- render
@@ -596,6 +1248,7 @@
   /** Badge per tab: what still needs attention. */
   function tabBadge(id) {
     if (id === 'teachers') { const n = restrictedTeachers().length; return S.teachers.length ? [n || '✓', n ? 'warn' : 'ok'] : null; }
+    if (id === 'subjects' && S.subjectPlan) { const n = S.subjectPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
     return null;
   }
 
@@ -618,7 +1271,7 @@
     });
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers })[S.tab]();
+    ({ teachers: renderTeachers, subjects: renderSubjectsTab })[S.tab]();
     renderFooter();
   }
 
@@ -669,6 +1322,71 @@
       ]));
   }
 
+  /** Tab "Disciplinas": distribution CSVs -> JSON -> create subjects. */
+  function renderSubjectsTab() {
+    add(UI.body, el('p', 'lede', 'Cria as disciplinas da planilha de distribuição que ainda não existem.'));
+    const chips = !S.csv ? [] : (S.csv.files ? S.csv.files.map(function (f) { return shortFile(f.source) + ' · ' + f.total; })
+      : [shortFile(S.csv.source) + ' · ' + S.csv.total]);
+    add(UI.body, picker('fileDist', 'Escolher CSVs…', chips));
+    if (!S.csv) { add(UI.body, el('div', 'empty', 'Selecione um ou vários CSVs (Ctrl/⌘ para marcar vários).')); return; }
+
+    const p = S.subjectPlan;
+    if (!p) {
+      add(UI.body, kpis([[S.csv.total, 'linhas'], [S.csv.warnings.length, 'avisos', S.csv.warnings.length ? 'warn' : null]]),
+        el('div', 'empty', S.busy ? 'Comparando com o EduPage…' : ''),
+        button('Comparar com o EduPage', 'planSubjects', 'secondary', locked()));
+    } else {
+      add(UI.body,
+        kpis([
+          [p.toCreate.length, 'novas', p.toCreate.length ? 'warn' : 'ok'],
+          [p.items.length - p.toCreate.length, 'já existem'],
+          [p.skipped.length, 'fora', p.skipped.length ? 'warn' : null]
+        ]),
+        fold('Disciplinas', p.items.length, function (c) {
+          c.appendChild(table(['Abrev.', 'Nome', ''], p.items.map(function (it) {
+            return { cls: it.existingId ? 'mute' : null, cells: [{ text: it.short, cls: 'k' }, it.name,
+              { node: el('span', 'tag' + (it.existingId ? '' : ' new'), it.existingId ? 'existe' : 'nova') }] };
+          }), ['26%', '58%', '16%']));
+        }),
+        warningsFold([
+          ['Fora da criação', p.skipped],
+          ['Conjuntas com versões separadas já cadastradas', p.separateDuplicates],
+          ['Abreviações repetidas', p.duplicateShorts],
+          ['Planilha', S.csv.warnings]
+        ]));
+      add(UI.body, p.toCreate.length
+        ? button('Criar ' + p.toCreate.length + ' disciplina(s)', 'createSubjects', 'primary', locked())
+        : el('div', 'done', '✓ Todas as disciplinas já existem'));
+    }
+    add(UI.body,
+      p ? null : warningsFold([['Planilha', S.csv.warnings]]),
+      fold('Prévia do JSON', S.csv.total, function (c) {
+        c.appendChild(el('pre', null, JSON.stringify(S.csv.disciplinas.slice(0, 30), null, 2) +
+          (S.csv.total > 30 ? '\n… +' + (S.csv.total - 30) : '')));
+      }),
+      links([
+        p ? ['Comparar de novo', 'planSubjects', null, locked()] : null,
+        ['Copiar JSON', 'csvCopy'], ['Baixar JSON', 'csvDownload'],
+        S.createdSubjects ? ['Desfazer criação', 'undoSubjects', 'danger', locked()] : null
+      ]));
+  }
+
+  /** Copy text to the clipboard, with a textarea fallback. */
+  async function copyText(text, done) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (err) { /* ignore */ }
+      ta.remove();
+    }
+    S.message = { kind: 'ok', text: done || 'Copiado.' };
+    render();
+  }
+
   // ---------------------------------------------------------------- boot
 
   /** Install the panel and load teachers. */
@@ -689,6 +1407,9 @@
       },
       refresh: refresh,
       reportJson: reportJson,
+      parseDistribution: parseDistribution,
+      subjectShort: subjectShort,
+      turmaPrefix: turmaPrefix,
     };
     if (!S.gsh) {
       S.message = { kind: 'error', text: '__gsh não encontrado nesta página. Recarregue o editor e cole o script de novo.' };
