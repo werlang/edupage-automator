@@ -460,9 +460,11 @@
       const total = parseNumberPt(totalRaw);
       if (total === null) warnings.push('Linha ' + (i + 1) + ': total de períodos "' + totalRaw + '" não é número.');
       const tg = splitTurmaGrupo(r[colIndex('F')]);
-      if (!tg.turma || !/^[A-Z]+-\d+[A-Z]+$/.test(tg.turma)) {
-        warnings.push('Linha ' + (i + 1) + ': turma "' + (tg.turma || '') + '" incompleta na planilha.');
-      }
+      // Course + year is enough (the shift is not used); without a year the subject keeps only the
+      // course ("TSI--AN" -> "TSI - …"); without a course it cannot be created.
+      const tp = turmaPrefix(tg.turma);
+      if (!tp) warnings.push('Linha ' + (i + 1) + ': turma "' + (tg.turma || '') + '" sem curso — a disciplina não será criada.');
+      else if (!/\d/.test(tp)) warnings.push('Linha ' + (i + 1) + ': turma "' + tg.turma + '" sem ano — criada como "' + tp + ' - ' + disciplineName(disciplina) + '".');
       const item = { disciplina: disciplineName(disciplina), turma: tg.turma };
       if (tg.grupo) item.grupo = tg.grupo;
       // Column D "Turma conjunta ECA/TSI": the pair is bound later by bindJointClasses().
@@ -564,12 +566,13 @@
       const complete = !conflict && cursos.every(function (c) { return prefixByCourse[c]; });
       let prefixo = null;
       if (complete) {
-        prefixo = cursos.map(function (c, i) { return { p: prefixByCourse[c], year: Number(prefixByCourse[c].replace(/^\D+/, '')), i: i }; })
+        prefixo = cursos.map(function (c, i) { return { p: prefixByCourse[c], year: Number(prefixByCourse[c].replace(/^\D+/, '')) || 0, i: i }; })
           .sort(function (a, b) { return a.year - b.year || a.i - b.i; })
           .map(function (x) { return x.p; }).join('/');
       } else {
         dist.warnings.push('Turma conjunta ' + cursos.join('/') + ' "' + rows[0].disciplina + '" (' + turmas.join(', ') +
-          '): ' + (conflict ? 'turmas inconsistentes' : 'par não encontrado nos arquivos carregados') + ' — não será criada.');
+          '): ' + (conflict ? 'turmas inconsistentes' : 'par não encontrado nos arquivos carregados') +
+          ' — será criada como disciplina de um curso só.');
       }
       rows.forEach(function (d) {
         d.turmaConjunta = { cursos: cursos, turmas: turmas.slice() };
@@ -726,14 +729,17 @@
 
   /**
    * Course + year prefix of a turma, without the shift letters:
-   * "ECA-1AN" -> "ECA1", "INF-1AM" -> "INF1", "ECA-5" -> "ECA5". Null when there is no year
-   * ("ECA--", "TSI--AN").
+   * "ECA-1AN" -> "ECA1", "INF-1AM" -> "INF1", "ECA-5" -> "ECA5". Without a year only the course
+   * is kept ("TSI--AN" -> "TSI", "ECA--" -> "ECA"). Null when there is not even a course.
    * @param {string|null} turma
    * @returns {string|null}
    */
   function turmaPrefix(turma) {
-    const m = String(turma || '').trim().match(/^([A-Za-z]+)-(\d+)/);
-    return m ? m[1].toUpperCase() + m[2] : null;
+    const t = String(turma || '').trim();
+    const m = t.match(/^([A-Za-z]+)-(\d+)/);
+    if (m) return m[1].toUpperCase() + m[2];
+    const c = t.match(/^([A-Za-z]+)-/);
+    return c ? c[1].toUpperCase() : null;
   }
 
   /**
@@ -753,13 +759,10 @@
       const skipped = [];
       S.csv.disciplinas.forEach(function (d) {
         const tc = d.turmaConjunta;
-        if (tc && !tc.prefixo) {
-          skipped.push(d.disciplina + ' (turma conjunta ' + tc.cursos.join('/') + ' sem par)');
-          return;
-        }
-        const prefix = tc ? tc.prefixo : turmaPrefix(d.turma);
+        // Joint class without a partner: create it as a single-course subject (own turma prefix).
+        const prefix = tc && tc.prefixo ? tc.prefixo : turmaPrefix(d.turma);
         if (!prefix) {
-          skipped.push(d.disciplina + ' (turma "' + (d.turma || '') + '")');
+          skipped.push(d.disciplina + ' (turma "' + (d.turma || '') + '" sem curso)');
           return;
         }
         // "ECA1 - Cálculo I" / "ECA1-CalI"
@@ -769,11 +772,12 @@
         seen[key] = true;
         const hit = byKey.get(name);
         // Joint class: the single-course subjects ("TSI1 - …", "ECA8 - …") would be duplicates.
-        const separate = tc ? prefix.split('/').map(function (p) { return byKey.get(p + ' - ' + d.disciplina); })
+        const paired = !!(tc && tc.prefixo);
+        const separate = paired ? prefix.split('/').map(function (p) { return byKey.get(p + ' - ' + d.disciplina); })
           .filter(Boolean).map(function (x) { return x.id + ' "' + x.name + '"'; }) : [];
         items.push({ name: name, short: prefix + '-' + subjectShort(d.disciplina),
           existingId: hit ? hit.id : null, existingShort: hit ? hit.short : null,
-          joint: !!tc, separate: separate });
+          joint: paired, separate: separate });
       });
       const shortCount = {};
       items.forEach(function (it) { shortCount[it.short] = (shortCount[it.short] || 0) + 1; });
