@@ -45,27 +45,50 @@ export function readMessages(stream, receive) {
   });
 }
 
-/** Start a single shared relay when absent. Only connection setup is retried, never CDP commands. */
+/** Serialize stale-socket cleanup and bind; never unlink a socket another starter just created. */
+async function acquireStartupLock(socket) {
+  const lock = socket + '.starting';
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try {
+      fs.mkdirSync(lock, { mode: 0o700 });
+      return () => fs.rmdirSync(lock);
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  throw new Error('CDP startup lock is busy: ' + lock +
+    '. If a starter crashed, remove this empty directory only after confirming no helper is starting.');
+}
+
+/** Start one shared relay when absent. Setup retries never send or replay CDP commands. */
 export async function openConnection({ start = true } = {}) {
   const socket = socketPath();
   try { return await connect(socket); } catch (error) {
     if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error;
     if (!start) return null;
-    if (error.code === 'ECONNREFUSED') fs.rmSync(socket, { force: true });
   }
-  const child = spawn(process.execPath, [fileURLToPath(new URL('./relay.mjs', import.meta.url)), socket], {
-    detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc']
-  });
-  await new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('exit', (code) => reject(new Error('CDP relay failed to start (exit ' + code + ')')));
-    child.once('message', (message) => {
-      child.disconnect();
-      message.error ? reject(new Error(message.error)) : resolve();
+  const release = await acquireStartupLock(socket);
+  try {
+    // A competing starter may have finished while we waited for the lock.
+    try { return await connect(socket); } catch (error) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error;
+      if (error.code === 'ECONNREFUSED') fs.rmSync(socket, { force: true });
+    }
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./relay.mjs', import.meta.url)), socket], {
+      detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc']
     });
-  });
-  child.unref();
-  return connect(socket);
+    await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('exit', (code) => reject(new Error('CDP relay failed to start (exit ' + code + ')')));
+      child.once('message', (message) => {
+        child.disconnect();
+        message.error ? reject(new Error(message.error)) : resolve();
+      });
+    });
+    child.unref();
+    return await connect(socket);
+  } finally { release(); }
 }
 
 /** Find Chrome's WebSocket endpoint using the existing environment/port/profile order. */

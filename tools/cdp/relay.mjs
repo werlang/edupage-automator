@@ -96,8 +96,9 @@ const server = net.createServer((client) => {
 });
 server.on('error', (error) => {
   // Another starter may have won the bind race. It owns that socket.
-  process.send?.(error.code === 'EADDRINUSE' ? { ready: true } : { error: error.message });
-  process.exit(error.code === 'EADDRINUSE' ? 0 : 2);
+  const anotherStarterWon = ['EADDRINUSE', 'EEXIST'].includes(error.code);
+  process.send?.(anotherStarterWon ? { ready: true } : { error: error.message });
+  process.exit(anotherStarterWon ? 0 : 2);
 });
 server.listen(socket, () => {
   ownsSocket = true;

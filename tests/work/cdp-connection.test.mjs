@@ -131,3 +131,15 @@ test('Chrome disconnect fails the command promptly without reconnect or replay',
   assert.equal(fixture.evaluations, 1);
   assert.equal(JSON.parse((await command(fixture.env, ['--status'])).stdout).running, false);
 });
+
+test('concurrent commands recover a killed relay with one replacement connection', async (t) => {
+  const fixture = await browserFixture();
+  t.after(async () => { await command(fixture.env, ['--stop']); fixture.close(); });
+  assert.equal((await command(fixture.env, ['--expr', 'before-kill'])).code, 0);
+  const status = JSON.parse((await command(fixture.env, ['--status'])).stdout);
+  process.kill(status.pid, 'SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const results = await Promise.all(Array.from({ length: 8 }, (_, i) => command(fixture.env, ['--expr', 'after-kill-' + i])));
+  for (const result of results) assert.equal(result.code, 0, result.stderr);
+  assert.equal(fixture.connections, 2, 'one original plus exactly one replacement browser connection');
+});
