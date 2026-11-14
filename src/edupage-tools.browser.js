@@ -34,7 +34,8 @@
  * 6. Preferências (CSV do formulário): Regra Geral 1/2 (+ jornada 8h, blocos), Capacitação (2 dias livres),
  *    Garantia de 1 dia Livre (exceto quem abdicou) e dia de preparação →
  *    `cardrelationships.teacherids` das relações com essas notas (só para quem respondeu);
- *    Regra Geral 3 → `teachers.timeoff` com os turnos indisponíveis. docs/teacher-preferences.md.
+ *    Regra Geral 3 → `teachers.timeoff` com os turnos indisponíveis, exceto quarta T5–T6
+ *    (Reunião Docente). docs/teacher-preferences.md.
  * 5. Salas das disciplinas (CSV "… - Disciplinas"): maps rows to subjects "<Curso><Ano> - <Disciplina>"
  *    and writes `subjects.metaclassroomids = [...Preferenciais, "*normal", ...Viáveis]`
  *    (Optimal before the marker, Normal after). Subjects no CSV row matches get the "Qualquer Sala"
@@ -1663,7 +1664,14 @@
   const SHIFT_PERIODS = { manha: [1, 6], tarde: [7, 12], noite: [13, 18] };
 
   /**
-   * Regra Geral 3 → teacher timeoff: everything available except the chosen shifts.
+   * Slots Regra 3 never blocks: Wednesday T5–T6 (periods 11–12), the "Reunião Docente".
+   * Even a teacher who picked "Quarta à tarde" stays available there.
+   */
+  const ALWAYS_FREE = [{ day: 2, periods: [11, 12], label: 'quarta T5–T6 (reunião docente)' }];
+
+  /**
+   * Regra Geral 3 → teacher timeoff: everything available except the chosen shifts, and never
+   * the ALWAYS_FREE slots (Wednesday T5–T6).
    * Grid: [[[mon, tue, wed, thu, fri]]], each a 19-char string, char i = period i ("1" free, "0" blocked).
    * @param {{manha:number[], tarde:number[], noite:number[]}} shifts weekday indexes per shift
    */
@@ -1674,6 +1682,7 @@
         for (let p = SHIFT_PERIODS[k][0]; p <= SHIFT_PERIODS[k][1]; p += 1) days[d][p] = '0';
       });
     });
+    ALWAYS_FREE.forEach(function (f) { f.periods.forEach(function (p) { days[f.day][p] = '1'; }); });
     return [[days.map(function (d) { return d.join(''); })]];
   }
 
