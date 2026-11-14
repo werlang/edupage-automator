@@ -30,7 +30,7 @@
  *   --clip panel|x,y,w,h   crop the screenshot (panel = the tools panel's bounding box)
  *   --timeout <ms>         whole-run limit (default 60000)
  *
- * Commands reuse a background connection: approve Chrome once until --stop, disconnect, or restart.
+ * Commands reuse a background connection: approve Chrome once until 30 minutes idle, --stop, disconnect, or restart.
  * Endpoint discovery: $CDP_WS, else http://127.0.0.1:$CDP_PORT/json/version (Chrome started with
  * --remote-debugging-port), else the DevToolsActivePort file of the default Chrome profile.
  *

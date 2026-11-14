@@ -17,8 +17,12 @@ No Chrome flags, profile changes, or additional sign-in are needed.
 
 `--status` reports whether the relay is running and connected, without starting it
 or contacting Chrome. `--stop` releases the connection. Approval lasts until
-Chrome disconnects, Chrome restarts, the relay exits, or you run `--stop`. The next
+30 minutes pass without an active command, Chrome disconnects, Chrome restarts,
+the relay exits, or you run `--stop`. The next
 browser command then starts a new connection and Chrome may prompt again.
+The idle countdown starts when the last running command exits. Long-running
+commands suspend it; `--status` does not reset it. Status includes `idleExpiresAt`
+(epoch milliseconds, or null while a command is running).
 A command timeout does **not** stop the relay, so approving a pending prompt and
 running a new read-only command can use the same connection.
 
