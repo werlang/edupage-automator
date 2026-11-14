@@ -48,3 +48,7 @@ Work probes use a local fake Chrome WebSocket, never the operator's browser:
 ```sh
 node --test tests/work/cdp-connection.test.mjs
 ```
+
+Relay startup is serialized. If an interrupted starter leaves a `.starting`
+directory, setup fails with its path after five seconds. Remove that empty
+directory only after confirming no helper is still starting, then retry a read.
