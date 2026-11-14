@@ -9,7 +9,7 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc.). Each tab is
+ * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc. · Preferências · Aulas). Each tab is
  * file → numbers → one primary action; lists and warnings are collapsed; confirmations and
  * messages live in the footer. Loading a file runs the read-only comparison automatically.
  *
@@ -19,8 +19,8 @@
  *    period) for every teacher that has a blocked slot.
  * 2. Distribuição (CSV): reads one or more "DISTRIBUIÇÃO DISCIPLINAS - Planejamento" exports
  *    (merged into one batch) and returns
- *    JSON {disciplina, turma, grupo?, professorS1, professorS2, totalPeriodosSemanais, duracaoEad}
- *    from columns C, F, Q, V, AG, AJ. Read-only; never touches EduPage.
+ *    JSON {disciplina, turma, grupo?, professorS1, professorS2, totalPeriodosSemanais, duracaoEad, oferta}
+ *    from columns C, F, Q, V, AG, AJ, P/U (oferta = ["S1","S2"] where the column holds "V"). Read-only; never touches EduPage.
  *    Column D "Turma conjunta A/B" binds rows of both courses with the same discipline name:
  *    `turmaConjunta = {cursos, turmas, prefixo:"TSI1/ECA8"}` (lower year first).
  * 3. Criar disciplinas: from that JSON, adds one `subjects` row per distinct (turma prefix,
@@ -39,6 +39,11 @@
  *    and writes `subjects.metaclassroomids = [...Preferenciais, "*normal", ...Viáveis]`
  *    (Optimal before the marker, Normal after). Subjects no CSV row matches get the "Qualquer Sala"
  *    rooms as Optimal. Reports every mismatch; backup + verify + undo.
+ * 7. Aulas: rows offered in the document's semester ("… 2027-1" → P/Q) → `add lessons`, one per
+ *    subject × group: count 1, durationperiods = total − EAD, the semester's teacher(s) (several rows
+ *    = co-teaching), classids/groupids of the turma (joint subject → both classes), rooms
+ *    `[["*subject"]]`. The server creates the unplaced cards. Unresolved rows are pendências;
+ *    audit file + verify (fields + card count) + undo (remove lessons).
  *
  * Safety (AGENTS.md §2)
  * ---------------------
@@ -102,7 +107,9 @@
     prefPlan: null,
     prefBackup: null,
     manualMap: { subjects: {}, rooms: {} },
-    resolverOpen: false
+    resolverOpen: false,
+    lessonPlan: null,
+    createdLessons: null
   };
 
   // ---------------------------------------------------------------- page context
@@ -350,7 +357,9 @@
     { key: 'professorS1', col: 'Q', expect: /^Professor \(S1\)/ },
     { key: 'professorS2', col: 'V', expect: /^Professor \(S2\)/ },
     { key: 'totalPeriodosSemanais', col: 'AG', expect: /^Total de Per[ií]odos semanais/ },
-    { key: 'duracaoEad', col: 'AJ', expect: /Per[ií]odos semanais EAD/ }
+    { key: 'duracaoEad', col: 'AJ', expect: /Per[ií]odos semanais EAD/ },
+    { key: 'ofertaS1', col: 'P', expect: /^S1$/ },
+    { key: 'ofertaS2', col: 'U', expect: /^S2$/ }
   ];
 
   /**
@@ -478,11 +487,16 @@
       // Column D "Turma conjunta ECA/TSI": the pair is bound later by bindJointClasses().
       const joint = String(r[colIndex('D')] || '').match(/turma\s+conjunta\s+([A-Za-z]+)\s*\/\s*([A-Za-z]+)/i);
       if (joint) item.turmaConjunta = { cursos: [joint[1].toUpperCase(), joint[2].toUpperCase()] };
+      // Columns P / U hold "V" when the row is offered in semester 1 / 2 (both = whole year).
+      const oferta = [];
+      if (/^v$/i.test(String(r[colIndex('P')] || '').trim())) oferta.push('S1');
+      if (/^v$/i.test(String(r[colIndex('U')] || '').trim())) oferta.push('S2');
       disciplinas.push(Object.assign(item, {
         professorS1: textOrNull(r[colIndex('Q')]),
         professorS2: textOrNull(r[colIndex('V')]),
         totalPeriodosSemanais: total,
-        duracaoEad: eadDuration(r[colIndex('AJ')])
+        duracaoEad: eadDuration(r[colIndex('AJ')]),
+        oferta: oferta
       }));
     }
     return {
@@ -599,6 +613,7 @@
     const list = Array.prototype.slice.call(files || []);
     if (!list.length) return;
     S.subjectPlan = null;
+    S.lessonPlan = null;
     const parts = [];
     const errors = [];
     for (let i = 0; i < list.length; i += 1) {
@@ -1930,6 +1945,282 @@
     if (S.prefsCsv && S.gsh) await planPreferences();
   }
 
+  // ---------------------------------------------------------------- lessons (aulas) from the distribution
+
+  /** Card length limit: one shift has 6 periods (M1–M6, T1–T6, N1–N6). */
+  const MAX_DURATION = 6;
+  /** Lesson room pool: use the subject's rooms (Ótima/Normal set in "Salas × Disc."). */
+  const LESSON_ROOMS = [['*subject']];
+  /** Fields re-read to verify created lessons. */
+  const LESSON_FIELDS = ['id', 'subjectid', 'teacherids', 'classids', 'groupids', 'count', 'durationperiods', 'metaclassroomidss'];
+
+  /**
+   * Semester of the open document from its name ("Horarios 2027-1" -> 1), or null.
+   * @param {string} name
+   * @returns {1|2|null}
+   */
+  function docSemester(name) {
+    const m = String(name || '').match(/\d{4}\s*[-/.]\s*([12])\s*$/);
+    return m ? Number(m[1]) : null;
+  }
+
+  /**
+   * Is a distribution row offered in this semester? Uses the P/U flags ("oferta"); for an
+   * older JSON without them, the presence of that semester's teacher.
+   */
+  function offeredIn(d, sem) {
+    if (Array.isArray(d.oferta)) return d.oferta.indexOf('S' + sem) !== -1;
+    return !!(sem === 1 ? d.professorS1 : d.professorS2);
+  }
+
+  /**
+   * Class row of a turma: same short/name ("INF-1AM"); when the sheet omits the shift
+   * ("ECA-5"), the only class "ECA-5<letters>". Ambiguous or missing -> {cls:null, why}.
+   */
+  function findClass(turma, classes) {
+    const t = normalizeText(turma).replace(/\s+/g, '');
+    if (!t) return { cls: null, why: 'turma vazia' };
+    const exact = classes.filter(function (c) { return normalizeText(c.short).replace(/\s+/g, '') === t || normalizeText(c.name).replace(/\s+/g, '') === t; });
+    if (exact.length === 1) return { cls: exact[0] };
+    if (exact.length > 1) return { cls: null, why: 'mais de uma turma "' + turma + '"' };
+    if (!/\d$/.test(t)) return { cls: null, why: 'turma "' + turma + '" sem ano não existe no EduPage' };
+    const re = new RegExp('^' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[a-z]+$');
+    const loose = classes.filter(function (c) { return re.test(normalizeText(c.short).replace(/\s+/g, '')); });
+    if (loose.length === 1) return { cls: loose[0], approx: true };
+    return { cls: null, why: loose.length ? 'turma "' + turma + '" ambígua (' + loose.map(function (c) { return c.short; }).join(', ') + ')'
+      : 'turma "' + turma + '" não existe no EduPage' };
+  }
+
+  /** Group of a class: "G1" -> "Grupo 1"; no grupo -> the entire-class group. */
+  function findGroup(cls, grupo, groups) {
+    const own = groups.filter(function (g) { return g.classid === cls.id; });
+    if (!grupo) {
+      const e = own.filter(function (g) { return g.entireclass; });
+      return e.length === 1 ? { group: e[0] } : { group: null, why: cls.short + ' sem "Turma completa"' };
+    }
+    const n = String(grupo).match(/(\d+)/);
+    const want = n ? 'grupo ' + n[1] : normalizeText(grupo);
+    const hit = own.filter(function (g) { return normalizeText(g.name) === want; });
+    return hit.length === 1 ? { group: hit[0] } : { group: null, why: 'grupo "' + grupo + '" não existe em ' + cls.short };
+  }
+
+  /**
+   * Plan the lessons of the loaded distribution for the open document's semester.
+   * One lesson per (subject, groups): rows of a joint class merge into one lesson with both
+   * classes. Each lesson: count 1 card, duration = total − EAD periods, the semester's teacher,
+   * rooms from the subject. Anything that cannot be resolved exactly is an issue and is not
+   * created (fail closed); an empty teacher cell creates the lesson without a teacher (warned).
+   */
+  async function planLessons() {
+    if (!S.csv || !S.csv.disciplinas.length) return;
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Lendo disciplinas, turmas, grupos, professores e aulas do EduPage…' };
+    render();
+    try {
+      const t = await fetchTables({
+        globals: ['tt_name'],
+        subjects: ['id', 'name', 'short', 'metaclassroomids'],
+        classes: ['id', 'name', 'short'],
+        groups: ['id', 'name', 'classid', 'entireclass'],
+        teachers: ['id', 'short', 'name', 'firstname', 'lastname'],
+        lessons: LESSON_FIELDS
+      });
+      S.docName = (t.globals && t.globals[0] && t.globals[0].tt_name) || S.docName;
+      const sem = docSemester(S.docName);
+      if (!sem) throw new Error('não sei o semestre do horário "' + S.docName + '" (esperado "… 2027-1" ou "… 2027-2")');
+      const subjects = t.subjects || [], classes = t.classes || [], groups = t.groups || [], teachers = t.teachers || [];
+      const subjectByKey = keyIndex(subjects, function (s) { return s.name; });
+      const subjectById = {};
+      subjects.forEach(function (s) { subjectById[s.id] = s; });
+      const teacherCache = {};
+      const issues = [], info = [], noTeacher = [], coTeaching = [];
+      const byKey = {}, order = [];
+      let offered = 0, otherSem = 0;
+
+      S.csv.disciplinas.forEach(function (d) {
+        if (!offeredIn(d, sem)) { otherSem += 1; return; }
+        offered += 1;
+        const where = d.disciplina + ' (' + (d.turma || '?') + (d.grupo ? '/' + d.grupo : '') + ')';
+        const tc = d.turmaConjunta;
+        const prefix = tc && tc.prefixo ? tc.prefixo : turmaPrefix(d.turma);
+        if (!prefix) { issues.push(where + ': turma sem curso.'); return; }
+        const subjectName = prefix + ' - ' + d.disciplina;
+        const subject = subjectByKey.get(subjectName);
+        if (!subject) {
+          issues.push(where + ': disciplina "' + subjectName + '" ' + (subjectByKey.count(subjectName) ? 'aparece mais de uma vez' : 'não existe') + ' no EduPage (aba Disciplinas).');
+          return;
+        }
+        const fc = findClass(d.turma, classes);
+        if (!fc.cls) { issues.push(where + ': ' + fc.why + '.'); return; }
+        if (fc.approx) info.push(where + ': turma "' + d.turma + '" → ' + fc.cls.short + '.');
+        const fg = findGroup(fc.cls, d.grupo, groups);
+        if (!fg.group) { issues.push(where + ': ' + fg.why + '.'); return; }
+        const total = d.totalPeriodosSemanais;
+        const duration = total === null || total === undefined ? null : total - (d.duracaoEad || 0);
+        if (duration === null || !Number.isInteger(duration) || duration < 1) {
+          issues.push(where + ': duração inválida (total ' + total + ', EAD ' + d.duracaoEad + ').');
+          return;
+        }
+        if (duration > MAX_DURATION) {
+          issues.push(where + ': ' + duration + ' períodos presenciais não cabem em um turno (máx. ' + MAX_DURATION + ').');
+          return;
+        }
+        // Teacher of this semester.
+        const tName = sem === 1 ? d.professorS1 : d.professorS2;
+        let teacher = null;
+        if (tName) {
+          if (!teacherCache[tName]) teacherCache[tName] = matchTeacher(tName, null, teachers);
+          const m = teacherCache[tName];
+          if (!m.teacher) { issues.push(where + ': professor "' + tName + '" ' + m.how + ' no EduPage.'); return; }
+          teacher = m.teacher;
+        }
+        // One lesson per subject + groups; a joint class adds its other course's group here.
+        const lessonKey = subject.id + '|' + (tc && tc.prefixo ? 'joint' : fg.group.id);
+        let it = byKey[lessonKey];
+        if (!it) {
+          it = byKey[lessonKey] = { key: lessonKey, subjectId: subject.id, subjectName: subject.name, subjectShort: subject.short,
+            classIds: [], classShorts: [], groupIds: [], groupLabels: [], teacherIds: [], teacherNames: [],
+            duration: duration, count: 1, joint: !!(tc && tc.prefixo), sources: [] };
+          order.push(it);
+        } else if (!it.joint) {
+          it.coTeaching = true;
+        }
+        if (it.duration !== duration) issues.push(it.subjectName + ': duração diferente entre as turmas da conjunta (' + it.duration + ' × ' + duration + '); usada ' + it.duration + '.');
+        if (it.classIds.indexOf(fc.cls.id) === -1) { it.classIds.push(fc.cls.id); it.classShorts.push(fc.cls.short); }
+        if (it.groupIds.indexOf(fg.group.id) === -1) { it.groupIds.push(fg.group.id); it.groupLabels.push(fc.cls.short + (fg.group.entireclass ? '' : '/' + fg.group.name.replace(/^Grupo\s*/i, 'G'))); }
+        if (teacher && it.teacherIds.indexOf(teacher.id) === -1) { it.teacherIds.push(teacher.id); it.teacherNames.push(teacher.short); }
+        else if (it.sources.length && !it.joint && (!teacher || it.teacherIds.indexOf(teacher.id) !== -1)) {
+          info.push(where + ': linha duplicada (mesmo professor) — criada uma aula só; confira se não são duas.');
+        }
+        it.sources.push(where);
+      });
+
+      // Joint lessons must have both courses; different teachers on the two rows are kept, but flagged.
+      order.forEach(function (it) {
+        if (it.joint && it.classIds.length < 2) info.push(it.subjectName + ': conjunta com só uma turma ofertada neste semestre (' + it.classShorts.join(', ') + ').');
+        if (it.joint && it.teacherIds.length > 1) info.push(it.subjectName + ': professores diferentes nas duas turmas — a aula fica com ' + it.teacherNames.join(' + ') + '.');
+        if (it.coTeaching) coTeaching.push(it.subjectName + ' (' + it.groupLabels.join(', ') + '): ' + (it.teacherNames.join(' + ') || 'sem professor'));
+        if (!it.teacherIds.length) noTeacher.push(it.subjectName + ' (' + it.groupLabels.join(', ') + ')');
+        const s = subjectById[it.subjectId];
+        if (!(s.metaclassroomids || []).some(function (x) { return /^\*\d+$/.test(String(x)); })) {
+          info.push(it.subjectName + ': disciplina sem salas — a aula fica sem sala (aba Salas × Disc.).');
+        }
+      });
+
+      // Already in the document: same subject and same groups.
+      const existing = {};
+      (t.lessons || []).forEach(function (l) { existing[l.subjectid + '|' + (l.groupids || []).slice().sort().join(',')] = l; });
+      order.forEach(function (it) {
+        const l = existing[it.subjectId + '|' + it.groupIds.slice().sort().join(',')];
+        if (!l) return;
+        it.existingId = l.id;
+        const diff = [];
+        if (l.durationperiods !== it.duration) diff.push('duração ' + l.durationperiods + ' → planilha ' + it.duration);
+        if ((l.teacherids || []).slice().sort().join(',') !== it.teacherIds.slice().sort().join(',')) diff.push('professores diferentes');
+        if (diff.length) info.push(it.subjectName + ' (' + it.groupLabels.join(', ') + '): já existe (' + l.id + ') com ' + diff.join(', ') + ' — não alterada.');
+      });
+
+      S.lessonPlan = {
+        semester: sem, offered: offered, otherSemester: otherSem, items: order,
+        toCreate: order.filter(function (it) { return !it.existingId; }),
+        issues: issues, info: info, noTeacher: noTeacher, coTeaching: coTeaching, existingLessons: (t.lessons || []).length
+      };
+      S.message = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao planejar as aulas: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /**
+   * Confirmed: add the planned lessons in chunks (the server creates their unplaced cards),
+   * then re-read every new lesson and its cards and verify each field.
+   */
+  async function applyCreateLessons() {
+    const items = S.lessonPlan.toCreate.slice();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Criando ' + items.length + ' aula(s)…' };
+    render();
+    const created = [];
+    try {
+      for (let i = 0; i < items.length; i += CHUNK) {
+        const chunk = items.slice(i, i + CHUNK);
+        const json = await send({ op: 'add', data: { table: 'lessons', rows: chunk.map(function (it) {
+          return { subjectid: it.subjectId, teacherids: it.teacherIds, classids: it.classIds, groupids: it.groupIds,
+            count: it.count, durationperiods: it.duration, metaclassroomidss: LESSON_ROOMS };
+        }) } });
+        const ids = (json.r && json.r.data) || [];
+        if (ids.length !== chunk.length) throw new Error('o EduPage devolveu ' + ids.length + ' id(s) para ' + chunk.length + ' aula(s)');
+        chunk.forEach(function (it, k) { created.push({ id: ids[k], item: it }); });
+      }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. ' + created.length + ' aula(s) foram criadas antes do erro (veja "Desfazer criação").' };
+    }
+    try {
+      const now = await fetchTables({ lessons: LESSON_FIELDS, cards: ['id', 'lessonid'] });
+      const byId = {}, cardsOf = {};
+      (now.lessons || []).forEach(function (l) { byId[l.id] = l; });
+      (now.cards || []).forEach(function (c) { cardsOf[c.lessonid] = (cardsOf[c.lessonid] || 0) + 1; });
+      const same = function (a, b) { return (a || []).slice().sort().join(',') === (b || []).slice().sort().join(','); };
+      const failed = [];
+      created.forEach(function (c) {
+        const l = byId[c.id], it = c.item;
+        const ok = !!l && l.subjectid === it.subjectId && same(l.teacherids, it.teacherIds) && same(l.classids, it.classIds) &&
+          same(l.groupids, it.groupIds) && l.count === it.count && l.durationperiods === it.duration &&
+          JSON.stringify(l.metaclassroomidss) === JSON.stringify(LESSON_ROOMS) && cardsOf[c.id] === it.count;
+        if (!ok) failed.push(it.subjectName + ' (' + it.groupLabels.join(', ') + ')');
+        S.audit.push({ at: new Date().toISOString(), action: 'create-lesson', ttgpid: S.ttgpid, doc: S.docName, lessonId: c.id,
+          subject: it.subjectName, groups: it.groupLabels, teachers: it.teacherNames, sources: it.sources,
+          after: l || null, cards: cardsOf[c.id] || 0, verifyOk: ok });
+      });
+      S.createdLessons = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName,
+        lessons: created.map(function (c) { return { id: c.id, subject: c.item.subjectName, groups: c.item.groupLabels }; }) };
+      if (created.length) downloadJson('audit-lessons-created-' + fileStamp() + '.json', S.createdLessons);
+      if (!S.message || S.message.kind !== 'error') {
+        S.message = failed.length
+          ? { kind: 'error', text: 'Criadas, mas a conferência falhou para: ' + failed.join(', ') }
+          : { kind: 'ok', text: 'Pronto: ' + created.length + ' aula(s) criada(s) com seus cartões (não alocados), conferidas relendo do EduPage.' };
+      }
+      S.lessonPlan = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Criadas, mas não consegui conferir: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: remove the lessons created in this session (their cards go with them). */
+  async function undoCreateLessons() {
+    const ids = S.createdLessons.lessons.map(function (l) { return l.id; });
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Desfazendo…' };
+    render();
+    try {
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        await send({ op: 'remove', data: { table: 'lessons', ids: ids.slice(i, i + CHUNK) } });
+      }
+      const now = await fetchTables({ lessons: ['id'], cards: ['id', 'lessonid'] });
+      const left = (now.lessons || []).filter(function (l) { return ids.indexOf(l.id) !== -1; });
+      const orphan = (now.cards || []).filter(function (c) { return ids.indexOf(c.lessonid) !== -1; });
+      ids.forEach(function (id) {
+        S.audit.push({ at: new Date().toISOString(), action: 'undo-create-lesson', ttgpid: S.ttgpid, lessonId: id,
+          verifyOk: !left.some(function (l) { return l.id === id; }) });
+      });
+      S.message = left.length || orphan.length
+        ? { kind: 'error', text: left.length + ' aula(s) e ' + orphan.length + ' cartão(ões) continuam lá depois de desfazer.' }
+        : { kind: 'ok', text: 'Desfeito: ' + ids.length + ' aula(s) removida(s), com seus cartões.' };
+      if (!left.length) S.createdLessons = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
   // ---------------------------------------------------------------- files
 
   /** YYYYMMDD-HHMMSS for file names. */
@@ -1968,7 +2259,8 @@
     { id: 'subjects', label: 'Disciplinas' },
     { id: 'rooms', label: 'Salas' },
     { id: 'subjectRooms', label: 'Salas × Disc.' },
-    { id: 'prefs', label: 'Preferências' }
+    { id: 'prefs', label: 'Preferências' },
+    { id: 'lessons', label: 'Aulas' }
   ];
 
   /** Panel stylesheet. One accent (blue) for actions, amber only for writes, muted everything else. */
@@ -2159,7 +2451,8 @@
           renameShorts: applyRenameShorts, undoRenameShorts: undoRenameShorts,
           createRooms: applyCreateRooms, undoRooms: undoCreateRooms,
           assignRooms: applySubjectRooms, undoAssignRooms: undoSubjectRooms,
-          applyPrefs: applyPreferences, undoPrefs: undoPreferences
+          applyPrefs: applyPreferences, undoPrefs: undoPreferences,
+          createLessons: applyCreateLessons, undoLessons: undoCreateLessons
         }[pending && pending.kind];
         return run ? run() : render();
       }
@@ -2215,6 +2508,16 @@
         return ask('undoPrefs', 'Restaurar as relações e os tempos livres de antes?');
       case 'prefIssuesCopy':
         return copyText(S.prefPlan ? S.prefPlan.issues.concat(S.prefPlan.info).join('\n') : '', 'Relatório copiado.');
+      case 'planLessons':
+        S.message = null;
+        return planLessons();
+      case 'createLessons':
+        return ask('createLessons', 'Criar ' + S.lessonPlan.toCreate.length + ' aula(s) (com cartões não alocados) no horário "' +
+          S.docName + '" (' + S.ttgpid + ')? A lista vai num arquivo de auditoria.');
+      case 'undoLessons':
+        return ask('undoLessons', 'Apagar as ' + S.createdLessons.lessons.length + ' aula(s) criadas agora, com seus cartões?');
+      case 'lessonIssuesCopy':
+        return copyText(S.lessonPlan ? S.lessonPlan.issues.concat(S.lessonPlan.info).join('\n') : '', 'Relatório copiado.');
       case 'openResolver':
         return openResolver();
       case 'resolverClose':
@@ -2371,6 +2674,7 @@
       const n = S.prefPlan.toUpdate.length + S.prefPlan.timeoffToUpdate.length;
       return [n || '✓', n ? 'warn' : 'ok'];
     }
+    if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
       const p = S.subjectRoomPlan;
       const n = p.toUpdate.length;
@@ -2398,7 +2702,7 @@
     });
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs })[S.tab]();
+    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons })[S.tab]();
     renderFooter();
   }
 
@@ -2640,6 +2944,61 @@
       ['Comparar de novo', 'planPrefs', null, locked()],
       (p.issues.length || p.info.length) ? ['Copiar relatório', 'prefIssuesCopy'] : null,
       S.prefBackup ? ['Desfazer', 'undoPrefs', 'danger', locked()] : null
+    ]));
+  }
+
+  /** Tab "Aulas": distribution rows of this semester -> lessons with one unplaced card. */
+  function renderLessons() {
+    const sem = docSemester(S.docName);
+    add(UI.body, el('p', 'lede', 'Uma aula por disciplina × turma/grupo do ' + (sem ? sem + 'º' : '?') +
+      ' semestre: 1 cartão de (total − EAD) períodos, professor do S' + (sem || '?') + ', salas da disciplina. O gerador aloca os cartões.'));
+    const chips = !S.csv ? [] : (S.csv.files ? S.csv.files.map(function (f) { return shortFile(f.source) + ' · ' + f.total; })
+      : [shortFile(S.csv.source) + ' · ' + S.csv.total]);
+    add(UI.body, picker('fileDist', 'Escolher CSVs de distribuição…', chips));
+    if (!S.csv) {
+      add(UI.body, el('div', 'empty', 'Os mesmos CSVs da aba Disciplinas (carregue todos os cursos juntos, por causa das conjuntas).'));
+      add(UI.body, S.createdLessons ? links([['Desfazer criação', 'undoLessons', 'danger', locked()]]) : null);
+      return;
+    }
+    const p = S.lessonPlan;
+    if (!p) {
+      add(UI.body, el('div', 'empty', S.busy ? 'Comparando com o EduPage…' : 'Crie as disciplinas antes (aba Disciplinas).'),
+        button('Comparar com o EduPage', 'planLessons', 'secondary', locked()));
+      add(UI.body, S.createdLessons ? links([['Desfazer criação', 'undoLessons', 'danger', locked()]]) : null);
+      return;
+    }
+    add(UI.body, kpis([
+      [p.toCreate.length, 'novas', p.toCreate.length ? 'warn' : 'ok'],
+      [p.items.length - p.toCreate.length, 'já existem'],
+      [p.issues.length, 'pendências', p.issues.length ? 'warn' : 'ok'],
+      [p.otherSemester, 'outro semestre']
+    ]));
+    if (p.issues.length) {
+      const c = el('div', 'callout');
+      c.appendChild(el('span', null, p.issues.length + ' linha(s) não viram aula: disciplina, turma, grupo ou professor sem par, ou duração inválida.'));
+      add(UI.body, c);
+    }
+    add(UI.body,
+      fold('Pendências', p.issues.length, function (c) { c.appendChild(list(p.issues)); }, true),
+      fold('Aulas', p.items.length, function (c) {
+        c.appendChild(table(['Disciplina', 'Turma', 'Professor', 'Dur.', ''], p.items.map(function (it) {
+          return { cls: it.existingId ? 'mute' : null, cells: [{ text: it.subjectShort, cls: 'k' }, it.groupLabels.join(' + '),
+            it.teacherNames.join(' + ') || '—', String(it.duration),
+            { node: el('span', 'tag' + (it.existingId ? '' : ' new'), it.existingId ? 'existe' : (it.joint ? 'conjunta' : 'nova')) }] };
+        }), ['27%', '26%', '25%', '8%', '14%']));
+      }),
+      warningsFold([
+        ['Sem professor na planilha (criadas sem professor)', p.noTeacher],
+        ['Mais de uma linha da mesma turma → uma aula com todos os professores', p.coTeaching],
+        ['Avisos', p.info]
+      ]));
+    add(UI.body, p.toCreate.length
+      ? button('Criar ' + p.toCreate.length + ' aula(s)', 'createLessons', 'primary', locked())
+      : el('div', 'done', '✓ Todas as aulas da planilha já existem'));
+    add(UI.body, links([
+      ['Comparar de novo', 'planLessons', null, locked()],
+      (p.issues.length || p.info.length) ? ['Copiar relatório', 'lessonIssuesCopy'] : null,
+      S.createdLessons ? ['Desfazer criação', 'undoLessons', 'danger', locked()] : null
     ]));
   }
 
