@@ -109,7 +109,8 @@
     manualMap: { subjects: {}, rooms: {}, lessons: {} },
     resolverOpen: false,
     lessonPlan: null,
-    createdLessons: null
+    createdLessons: null,
+    lessonRoomsBackup: null
   };
 
   // ---------------------------------------------------------------- page context
@@ -1286,6 +1287,89 @@
   }
 
   /**
+   * Resolver of room cells ("Lab MA, Labs B17", aggregations, manual room choices) into
+   * classroom ids, using the loaded rooms CSV. `unresolved` collects {short: reason}.
+   * @param {object[]} classrooms EduPage rows {id, name, short}
+   * @returns {{resolve: function(string, string[]): string[], unresolved: object}}
+   */
+  function roomResolver(classrooms) {
+    const unresolvedRooms = {};
+    const csvRoom = {};
+    S.roomsCsv.rooms.forEach(function (r) { csvRoom[normalizeText(r.short)] = r; });
+    const aggs = {};
+    Object.keys(S.roomsCsv.aggregations).forEach(function (k) { aggs[normalizeText(k)] = S.roomsCsv.aggregations[k]; });
+    // Resolve one CSV cell into classroom ids; `missing` collects what could not be resolved.
+    const resolve = function (cell, missing) {
+      const ids = [];
+      // A manual room choice (or "ignorar") wins over automatic matching.
+      const take = function (sh, reason, auto) {
+        const manual = S.manualMap.rooms[normalizeText(sh)];
+        if (manual === SKIP) return;
+        const room = manual ? classrooms.find(function (c) { return normalizeText(c.short) === normalizeText(manual); }) || null : auto;
+        if (!room) {
+          missing.push('"' + sh + '" ' + reason);
+          unresolvedRooms[sh] = reason;
+          return;
+        }
+        if (ids.indexOf(room.id) === -1) ids.push(room.id);
+      };
+      roomTokens(cell).forEach(function (tok) {
+        const key = normalizeText(tok);
+        const shorts = aggs[key] || (csvRoom[key] ? [csvRoom[key].short] : null);
+        if (!shorts) { take(tok, 'não está no CSV de salas', null); return; }
+        shorts.forEach(function (sh) { take(sh, 'não existe no EduPage', matchClassroom(csvRoom[normalizeText(sh)], classrooms)); });
+      });
+      return ids;
+    };
+    return { resolve: resolve, unresolved: unresolvedRooms };
+  }
+
+  /** Columns of the simultaneous (second) room of a lesson in "Alocação Salas de Aula - Disciplinas". */
+  const SIM_OPTIMAL = 'Salas Preferenciais (Simultânea)';
+  const SIM_NORMAL = 'Salas Viáveis (Simultânea)';
+
+  /**
+   * Second room slot per subject from the simultaneous columns: [optimal…, "*normal", normal…].
+   * Rows map to subjects like planSubjectRooms (manual matches included); a joint subject takes
+   * the union of its course parts. A row with an unresolved room gives no slot (fail closed).
+   * @returns {{bySubject: object, issues: string[]}}
+   */
+  function simultaneousSlots(subjects, classrooms) {
+    const resolve = roomResolver(classrooms).resolve;
+    const subIndex = keyIndex(subjects, function (x) { return x.name; });
+    const issues = [];
+    const parts = {};   // subjectId -> [{row, label}]
+    const jointOf = {};
+    subjects.forEach(function (x) {
+      const m = String(x.name).match(/^([A-Z]+\d+(?:\/[A-Z]+\d+)+) - (.+)$/);
+      if (m) m[1].split('/').forEach(function (p) { jointOf[matchKey(p + ' - ' + m[2])] = x; });
+    });
+    S.subjectRoomsCsv.rows.forEach(function (r) {
+      if (!roomTokens(r[SIM_OPTIMAL]).length && !roomTokens(r[SIM_NORMAL]).length) return;
+      const name = String(r['Curso'] || '').toUpperCase() + String(r['Sem / Ano'] || '') + ' - ' + r['Disciplina'];
+      const manual = S.manualMap.subjects[matchKey(name)];
+      if (manual === SKIP) return;
+      const subject = (manual ? subIndex.get(manual) : subIndex.get(name)) || jointOf[matchKey(name)];
+      const label = name + ' (linha ' + r.__line + ')';
+      if (!subject) { issues.push(label + ': sala simultânea sem disciplina no EduPage (resolva na aba Salas × Disc.).'); return; }
+      (parts[subject.id] = parts[subject.id] || []).push({ row: r, label: label });
+    });
+    const bySubject = {};
+    Object.keys(parts).forEach(function (id) {
+      const missing = [], optimal = [], normalAll = [];
+      parts[id].forEach(function (x) {
+        resolve(x.row[SIM_OPTIMAL], missing).forEach(function (rid) { if (optimal.indexOf(rid) === -1) optimal.push(rid); });
+        resolve(x.row[SIM_NORMAL], missing).forEach(function (rid) { if (normalAll.indexOf(rid) === -1) normalAll.push(rid); });
+      });
+      if (missing.length) { issues.push(parts[id].map(function (x) { return x.label; }).join(' + ') + ': sala simultânea não resolvida — sala ' + missing.join(', sala ')); return; }
+      const normal = normalAll.filter(function (rid) { return optimal.indexOf(rid) === -1; });
+      const slot = optimal.concat(normal.length ? [NORMAL_MARKER].concat(normal) : []);
+      if (slot.length) bySubject[id] = slot;
+    });
+    return { bySubject: bySubject, issues: issues };
+  }
+
+  /**
    * Build the assignment plan: map every CSV row to a subject ("<Curso><Ano> - <Disciplina>"),
    * expand aggregations, resolve room abbreviations to classroom ids, and build
    * metaclassroomids = [...optimal, "*normal", ...normal]. Every mismatch is reported.
@@ -1305,43 +1389,17 @@
       const classrooms = t.classrooms || [];
       const subIndex = keyIndex(subjects, function (s) { return s.name; });
       const unmatchedRows = [];
-      const unresolvedRooms = {};
       subjects.forEach(function (s) {
         // Joint subject "TSI1/ECA8 - X" also answers to "TSI1 - X" and "ECA8 - X" (unless those exist).
         const m = String(s.name).match(/^([A-Z]+\d+(?:\/[A-Z]+\d+)+) - (.+)$/);
         if (m) m[1].split('/').forEach(function (p) { subIndex.add(p + ' - ' + m[2], s); });
       });
-      const csvRoom = {};
-      S.roomsCsv.rooms.forEach(function (r) { csvRoom[normalizeText(r.short)] = r; });
-      const aggs = {};
-      Object.keys(S.roomsCsv.aggregations).forEach(function (k) { aggs[normalizeText(k)] = S.roomsCsv.aggregations[k]; });
-
+      const resolver = roomResolver(classrooms);
+      const resolve = resolver.resolve;
+      const unresolvedRooms = resolver.unresolved;
       const issues = [];
       const info = [];
       const byId = {};
-      // Resolve one CSV cell into classroom ids; `missing` collects what could not be resolved.
-      const resolve = function (cell, missing) {
-        const ids = [];
-        // A manual room choice (or "ignorar") wins over automatic matching.
-        const take = function (sh, reason, auto) {
-          const manual = S.manualMap.rooms[normalizeText(sh)];
-          if (manual === SKIP) return;
-          const room = manual ? classrooms.find(function (c) { return normalizeText(c.short) === normalizeText(manual); }) || null : auto;
-          if (!room) {
-            missing.push('"' + sh + '" ' + reason);
-            unresolvedRooms[sh] = reason;
-            return;
-          }
-          if (ids.indexOf(room.id) === -1) ids.push(room.id);
-        };
-        roomTokens(cell).forEach(function (tok) {
-          const key = normalizeText(tok);
-          const shorts = aggs[key] || (csvRoom[key] ? [csvRoom[key].short] : null);
-          if (!shorts) { take(tok, 'não está no CSV de salas', null); return; }
-          shorts.forEach(function (sh) { take(sh, 'não existe no EduPage', matchClassroom(csvRoom[normalizeText(sh)], classrooms)); });
-        });
-        return ids;
-      };
 
       const matched = {};
       const csvByKey = {};   // matchKey("<Curso><Ano> - <Disciplina>") -> CSV row (for joint subjects)
@@ -1560,6 +1618,8 @@
         if (!S.gsh) return;
         if (kind === 'rooms') await planRooms();
         if (S.roomsCsv && S.subjectRoomsCsv) await planSubjectRooms();
+        // The lesson plan uses the simultaneous rooms: refresh it when it exists.
+        if (S.lessonPlan && S.csv) await planLessons();
       })();
     };
     reader.readAsText(file, 'utf-8');
@@ -2066,6 +2126,7 @@
         classes: ['id', 'name', 'short'],
         groups: ['id', 'name', 'classid', 'entireclass'],
         teachers: ['id', 'short', 'name', 'firstname', 'lastname'],
+        classrooms: ['id', 'name', 'short'],
         lessons: LESSON_FIELDS
       });
       S.docName = (t.globals && t.globals[0] && t.globals[0].tt_name) || S.docName;
@@ -2207,6 +2268,20 @@
         }
       });
 
+      // Simultaneous (second) room from "Alocação Salas de Aula - Disciplinas": a lesson pool
+      // [["*subject"], [optimal…, "*normal", normal…]] — it cannot live on the subject.
+      const roomsLoaded = !!(S.roomsCsv && S.subjectRoomsCsv);
+      let roomIssues = [];
+      let sim = { bySubject: {} };
+      if (roomsLoaded) { ensureManualMap(); sim = simultaneousSlots(subjects, t.classrooms || []); roomIssues = sim.issues; }
+      const roomShort = {};
+      (t.classrooms || []).forEach(function (c) { roomShort[c.id] = c.short; });
+      order.forEach(function (it) {
+        const slot = sim.bySubject[it.subjectId];
+        it.rooms = slot ? [LESSON_ROOMS[0], slot] : LESSON_ROOMS;
+        it.simLabel = slot ? slot.map(function (x) { return x === NORMAL_MARKER ? '· Normal:' : (roomShort[x] || x); }).join(' ') : '';
+      });
+
       // Already in the document: same subject and same groups (each existing lesson used once).
       const existing = {};
       (t.lessons || []).forEach(function (l) {
@@ -2217,6 +2292,10 @@
         const l = (existing[it.subjectId + '|' + it.groupIds.slice().sort().join(',')] || []).shift();
         if (!l) return;
         it.existingId = l.id;
+        // Existing lesson: only the simultaneous slot is added/updated (never removed).
+        if (it.rooms.length > 1 && JSON.stringify(l.metaclassroomidss || []) !== JSON.stringify(it.rooms)) {
+          it.roomUpdate = { before: l.metaclassroomidss || [], after: it.rooms };
+        }
         const diff = [];
         if (l.durationperiods !== it.duration) diff.push('duração ' + l.durationperiods + ' → planilha ' + it.duration);
         if ((l.teacherids || []).slice().sort().join(',') !== it.teacherIds.slice().sort().join(',')) diff.push('professores diferentes');
@@ -2227,6 +2306,9 @@
         semester: sem, offered: offered, otherSemester: otherSem, items: order,
         toCreate: order.filter(function (it) { return !it.existingId; }),
         issues: issues, info: info, noTeacher: noTeacher, cases: cases, turmaCases: turmaCases, eadOnly: eadOnly,
+        roomsLoaded: roomsLoaded, roomIssues: roomIssues,
+        withSim: order.filter(function (it) { return it.rooms.length > 1; }),
+        toUpdateRooms: order.filter(function (it) { return it.roomUpdate; }),
         turmaPending: turmaCases.filter(function (c) { return !c.decided; }).length,
         undecided: cases.filter(function (c) { return !c.decided; }).length, existingLessons: (t.lessons || []).length
       };
@@ -2254,7 +2336,7 @@
         const chunk = items.slice(i, i + CHUNK);
         const json = await send({ op: 'add', data: { table: 'lessons', rows: chunk.map(function (it) {
           return { subjectid: it.subjectId, teacherids: it.teacherIds, classids: it.classIds, groupids: it.groupIds,
-            count: it.count, durationperiods: it.duration, metaclassroomidss: LESSON_ROOMS };
+            count: it.count, durationperiods: it.duration, metaclassroomidss: it.rooms };
         }) } });
         const ids = (json.r && json.r.data) || [];
         if (ids.length !== chunk.length) throw new Error('o EduPage devolveu ' + ids.length + ' id(s) para ' + chunk.length + ' aula(s)');
@@ -2274,7 +2356,7 @@
         const l = byId[c.id], it = c.item;
         const ok = !!l && l.subjectid === it.subjectId && same(l.teacherids, it.teacherIds) && same(l.classids, it.classIds) &&
           same(l.groupids, it.groupIds) && l.count === it.count && l.durationperiods === it.duration &&
-          JSON.stringify(l.metaclassroomidss) === JSON.stringify(LESSON_ROOMS) && cardsOf[c.id] === it.count;
+          JSON.stringify(l.metaclassroomidss) === JSON.stringify(it.rooms) && cardsOf[c.id] === it.count;
         if (!ok) failed.push(it.subjectName + ' (' + it.groupLabels.join(', ') + ')');
         S.audit.push({ at: new Date().toISOString(), action: 'create-lesson', ttgpid: S.ttgpid, doc: S.docName, lessonId: c.id,
           subject: it.subjectName, groups: it.groupLabels, teachers: it.teacherNames, sources: it.sources,
@@ -2295,6 +2377,77 @@
       S.busy = false;
       render();
     }
+  }
+
+  /**
+   * Confirmed: add/update the simultaneous room slot of existing lessons. Backs up each lesson's
+   * pool and its cards' rooms, writes `lessons.metaclassroomidss` (field merge), verifies by re-read.
+   */
+  async function applyLessonRooms() {
+    const items = S.lessonPlan.toUpdateRooms.slice();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Gravando a sala simultânea de ' + items.length + ' aula(s)…' };
+    render();
+    try {
+      const ids = items.map(function (it) { return it.existingId; });
+      const cards = ((await fetchTables({ cards: ['id', 'lessonid', 'classroomids'] })).cards || [])
+        .filter(function (c) { return ids.indexOf(c.lessonid) !== -1; });
+      S.lessonRoomsBackup = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName,
+        lessons: items.map(function (it) { return { id: it.existingId, subject: it.subjectName, groups: it.groupLabels, metaclassroomidss: it.roomUpdate.before }; }),
+        cards: cards };
+      downloadJson('audit-lesson-rooms-before-' + fileStamp() + '.json', S.lessonRoomsBackup);
+      const failed = await writeLessonRooms(items.map(function (it) {
+        return { id: it.existingId, label: it.subjectName + ' (' + it.groupLabels.join(', ') + ')', value: it.roomUpdate.after, before: it.roomUpdate.before };
+      }), 'lesson-simultaneous-room');
+      S.message = failed.length
+        ? { kind: 'error', text: 'Gravado, mas a conferência falhou para: ' + failed.join(', ') + '. Use "Desfazer salas simultâneas".' }
+        : { kind: 'ok', text: 'Pronto: sala simultânea de ' + items.length + ' aula(s) gravada e conferida relendo do EduPage.' };
+      if (!failed.length) { const msg = S.message; await planLessons(); S.message = msg; }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. Use "Desfazer salas simultâneas".' };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: restore the backed-up lesson pools. */
+  async function undoLessonRooms() {
+    S.busy = true;
+    render();
+    try {
+      const failed = await writeLessonRooms(S.lessonRoomsBackup.lessons.map(function (l) {
+        return { id: l.id, label: l.subject + ' (' + l.groups.join(', ') + ')', value: l.metaclassroomidss, before: null };
+      }), 'undo-lesson-simultaneous-room');
+      S.message = failed.length
+        ? { kind: 'error', text: 'Desfazer não conferiu para: ' + failed.join(', ') }
+        : { kind: 'ok', text: 'Desfeito: salas de ' + S.lessonRoomsBackup.lessons.length + ' aula(s) restauradas.' };
+      if (!failed.length) { S.lessonRoomsBackup = null; const msg = S.message; await planLessons(); S.message = msg; }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** update lessons {id, metaclassroomidss} in chunks and verify each by re-read. Returns failed labels. */
+  async function writeLessonRooms(items, action) {
+    for (let i = 0; i < items.length; i += CHUNK) {
+      await send({ op: 'update', data: { table: 'lessons', rows: items.slice(i, i + CHUNK).map(function (it) {
+        return { id: it.id, metaclassroomidss: it.value };
+      }) } });
+    }
+    const now = (await fetchTables({ lessons: LESSON_FIELDS })).lessons || [];
+    const failed = [];
+    items.forEach(function (it) {
+      const row = now.find(function (l) { return l.id === it.id; });
+      const ok = !!row && JSON.stringify(row.metaclassroomidss || []) === JSON.stringify(it.value);
+      if (!ok) failed.push(it.label);
+      S.audit.push({ at: new Date().toISOString(), action: action, ttgpid: S.ttgpid, doc: S.docName, lessonId: it.id,
+        label: it.label, before: it.before, after: row ? row.metaclassroomidss : null, verifyOk: ok });
+    });
+    return failed;
   }
 
   /** Confirmed: remove the lessons created in this session (their cards go with them). */
@@ -2557,7 +2710,8 @@
           createRooms: applyCreateRooms, undoRooms: undoCreateRooms,
           assignRooms: applySubjectRooms, undoAssignRooms: undoSubjectRooms,
           applyPrefs: applyPreferences, undoPrefs: undoPreferences,
-          createLessons: applyCreateLessons, undoLessons: undoCreateLessons
+          createLessons: applyCreateLessons, undoLessons: undoCreateLessons,
+          lessonRooms: applyLessonRooms, undoLessonRooms: undoLessonRooms,
         }[pending && pending.kind];
         return run ? run() : render();
       }
@@ -2621,6 +2775,11 @@
           S.docName + '" (' + S.ttgpid + ')? A lista vai num arquivo de auditoria.');
       case 'undoLessons':
         return ask('undoLessons', 'Apagar as ' + S.createdLessons.lessons.length + ' aula(s) criadas agora, com seus cartões?');
+      case 'lessonRooms':
+        return ask('lessonRooms', 'Gravar a sala simultânea em ' + S.lessonPlan.toUpdateRooms.length + ' aula(s) existente(s) de "' +
+          S.docName + '"? A sala da disciplina continua no 1º espaço; um backup é baixado antes.');
+      case 'undoLessonRooms':
+        return ask('undoLessonRooms', 'Restaurar as salas de antes em ' + S.lessonRoomsBackup.lessons.length + ' aula(s)?');
       case 'openLessonResolver':
         return openLessonResolver();
       case 'lessonResolverApply':
@@ -2783,7 +2942,7 @@
       const n = S.prefPlan.toUpdate.length + S.prefPlan.timeoffToUpdate.length;
       return [n || '✓', n ? 'warn' : 'ok'];
     }
-    if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreate.length + S.lessonPlan.toUpdateRooms.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
       const p = S.subjectRoomPlan;
       const n = p.toUpdate.length;
@@ -3060,10 +3219,13 @@
   function renderLessons() {
     const sem = docSemester(S.docName);
     add(UI.body, el('p', 'lede', 'Uma aula por disciplina × turma/grupo do ' + (sem ? sem + 'º' : '?') +
-      ' semestre: 1 cartão de (total − EAD) períodos, professor do S' + (sem || '?') + ', salas da disciplina. O gerador aloca os cartões.'));
+      ' semestre: 1 cartão de (total − EAD) períodos, professor do S' + (sem || '?') + ', salas da disciplina + sala simultânea (quando houver). O gerador aloca os cartões.'));
     const chips = !S.csv ? [] : (S.csv.files ? S.csv.files.map(function (f) { return shortFile(f.source) + ' · ' + f.total; })
       : [shortFile(S.csv.source) + ' · ' + S.csv.total]);
-    add(UI.body, picker('fileDist', 'Escolher CSVs de distribuição…', chips));
+    add(UI.body, picker('fileDist', 'Escolher CSVs de distribuição…', chips),
+      picker('fileRooms', 'CSV de salas (para as simultâneas)…', S.roomsCsv ? [shortFile(S.roomsCsv.source) + ' · ' + S.roomsCsv.rooms.length + ' salas'] : []),
+      picker('fileSubjectRooms', 'CSV de salas por disciplina (simultâneas)…',
+        S.subjectRoomsCsv ? [shortFile(S.subjectRoomsCsv.source) + ' · ' + S.subjectRoomsCsv.rows.length + ' linhas'] : []));
     if (!S.csv) {
       add(UI.body, el('div', 'empty', 'Os mesmos CSVs da aba Disciplinas (carregue todos os cursos juntos, por causa das conjuntas).'));
       add(UI.body, S.createdLessons ? links([['Desfazer criação', 'undoLessons', 'danger', locked()]]) : null);
@@ -3097,7 +3259,19 @@
       c.appendChild(button('Decidir…', 'openLessonResolver', 'secondary', locked()));
       add(UI.body, c);
     }
+    if (!p.roomsLoaded) {
+      const c = el('div', 'callout');
+      c.appendChild(el('span', null, 'Sem os dois CSVs de salas, as aulas ficam só com as salas da disciplina (sem a sala simultânea).'));
+      add(UI.body, c);
+    }
     add(UI.body,
+      fold('Salas simultâneas', p.withSim.length, function (c) {
+        c.appendChild(table(['Disciplina', 'Turma', 'Sala simultânea', ''], p.withSim.map(function (it) {
+          const state = !it.existingId ? 'nova' : it.roomUpdate ? 'gravar' : 'igual';
+          return { cls: state === 'igual' ? 'mute' : null, cells: [{ text: it.subjectShort, cls: 'k' }, it.groupLabels.join(' + '), it.simLabel,
+            { node: el('span', 'tag' + (state === 'igual' ? '' : ' new'), state) }] };
+        }), ['26%', '24%', '36%', '14%']));
+      }),
       fold('Pendências', p.issues.length, function (c) { c.appendChild(list(p.issues)); }, true),
       fold('Aulas', p.items.length, function (c) {
         c.appendChild(table(['Disciplina', 'Turma', 'Professor', 'Dur.', ''], p.items.map(function (it) {
@@ -3110,15 +3284,21 @@
       warningsFold([
         ['Sem professor na planilha (criadas sem professor)', p.noTeacher],
         ['Só EAD — sem aula no horário', p.eadOnly],
+        ['Sala simultânea não aplicada', p.roomIssues],
         ['Avisos', p.info]
       ]));
     add(UI.body, p.toCreate.length
       ? button('Criar ' + p.toCreate.length + ' aula(s)', 'createLessons', 'primary', locked())
       : el('div', 'done', '✓ Todas as aulas da planilha já existem'));
+    if (p.toUpdateRooms.length) {
+      add(UI.body, button('Gravar sala simultânea em ' + p.toUpdateRooms.length + ' aula(s) existente(s)', 'lessonRooms',
+        p.toCreate.length ? 'secondary' : 'primary', locked()));
+    }
     add(UI.body, links([
       ['Comparar de novo', 'planLessons', null, locked()],
       (p.issues.length || p.info.length) ? ['Copiar relatório', 'lessonIssuesCopy'] : null,
-      S.createdLessons ? ['Desfazer criação', 'undoLessons', 'danger', locked()] : null
+      S.createdLessons ? ['Desfazer criação', 'undoLessons', 'danger', locked()] : null,
+      S.lessonRoomsBackup ? ['Desfazer salas simultâneas', 'undoLessonRooms', 'danger', locked()] : null
     ]));
   }
 
