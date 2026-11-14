@@ -31,6 +31,10 @@
  * 4. Salas (CSV "Alocação Salas de Aula - Salas"): adds one `classrooms` row per real room —
  *    name "<Bloco> - <Sala>", short "Abreviação". Aggregation rows ("Agrega …") are not created;
  *    they are expanded into their member rooms for tool 5.
+ * 6. Preferências (CSV do formulário): Regra Geral 1/2 (+ jornada 8h, blocos), Capacitação (2 dias livres),
+ *    Garantia de 1 dia Livre (exceto quem abdicou) e dia de preparação →
+ *    `cardrelationships.teacherids` das relações com essas notas (só para quem respondeu);
+ *    Regra Geral 3 → `teachers.timeoff` com os turnos indisponíveis. docs/teacher-preferences.md.
  * 5. Salas das disciplinas (CSV "… - Disciplinas"): maps rows to subjects "<Curso><Ano> - <Disciplina>"
  *    and writes `subjects.metaclassroomids = [...Preferenciais, "*normal", ...Viáveis]`
  *    (Optimal before the marker, Normal after). Subjects no CSV row matches get the "Qualquer Sala"
@@ -94,6 +98,9 @@
     subjectRoomPlan: null,
     subjectRoomsBackup: null,
     tab: 'teachers',
+    prefsCsv: null,
+    prefPlan: null,
+    prefBackup: null,
     manualMap: { subjects: {}, rooms: {} },
     resolverOpen: false
   };
@@ -1543,6 +1550,386 @@
     reader.readAsText(file, 'utf-8');
   }
 
+  // ---------------------------------------------------------------- teacher preferences (form CSV → card relationships)
+  // Mapping documented in docs/teacher-preferences.md.
+
+  /** Relation notes managed by the preferences tool (compared with matchKey). */
+  const PREF_RULES = {
+    r1: 'Regra Geral 1: Tentativa segundo dia livre (efetivo)',
+    r2: 'Regra Geral 2: Máximo de 4 Períodos Consecutivos',
+    r2h8: 'Regra Geral 2: Jornada máxima 8h',
+    r2blocks: 'Regra 2: Evita mais de 3 perídos (blocos de 4+ da mesma disciplina)',
+    // Capacitação = like Regra 1, but with two free days instead of "Regra Geral 1".
+    cap: 'Capacitação: 2 dias Livres',
+    // Everyone who answered (Regra 1/2/3) except those who gave up their preparation day.
+    guarantee: 'Garantia de 1 dia Livre'
+  };
+  const WEEKDAYS = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta'];
+
+  /** "Segunda, Sexta" / "Seg, Qui" -> [0, 4] (sorted weekday indexes). */
+  function parseWeekdays(cell) {
+    const map = { segunda: 0, seg: 0, terca: 1, ter: 1, quarta: 2, qua: 2, quinta: 3, qui: 3, sexta: 4, sex: 4 };
+    const out = [];
+    String(cell || '').split(/[,;\s]+/).forEach(function (t) {
+      const d = map[normalizeText(t)];
+      if (d != null && out.indexOf(d) === -1) out.push(d);
+    });
+    return out.sort();
+  }
+
+  /** Period ranges (period numbers = timeoff string index; index 0 is unused). */
+  const SHIFT_PERIODS = { manha: [1, 6], tarde: [7, 12], noite: [13, 18] };
+
+  /**
+   * Regra Geral 3 → teacher timeoff: everything available except the chosen shifts.
+   * Grid: [[[mon, tue, wed, thu, fri]]], each a 19-char string, char i = period i ("1" free, "0" blocked).
+   * @param {{manha:number[], tarde:number[], noite:number[]}} shifts weekday indexes per shift
+   */
+  function shiftsTimeoff(shifts) {
+    const days = WEEKDAYS.map(function () { return '1'.repeat(19).split(''); });
+    Object.keys(SHIFT_PERIODS).forEach(function (k) {
+      (shifts[k] || []).forEach(function (d) {
+        for (let p = SHIFT_PERIODS[k][0]; p <= SHIFT_PERIODS[k][1]; p += 1) days[d][p] = '0';
+      });
+    });
+    return [[days.map(function (d) { return d.join(''); })]];
+  }
+
+  /** Human summary of chosen shifts: "Manhã Seg, Qui · Noite Sex". */
+  function shiftsLabel(shifts) {
+    return [['manha', 'Manhã'], ['tarde', 'Tarde'], ['noite', 'Noite']].filter(function (k) { return shifts[k[0]].length; })
+      .map(function (k) { return k[1] + ' ' + shifts[k[0]].map(function (d) { return WEEKDAYS[d].slice(0, 3); }).join(', '); }).join(' · ');
+  }
+
+  /** [0, 4] -> "Preparação Segunda OU Sexta". */
+  function prepNote(days) {
+    return days.length ? 'Preparação ' + days.map(function (d) { return WEEKDAYS[d]; }).join(' OU ') : null;
+  }
+
+  /** Name tokens for teacher matching (no accents/case, no "da/de/dos", no initials). */
+  function nameTokens(value) {
+    return normalizeText(String(value).replace(/\./g, ' ')).split(' ').filter(function (t) {
+      return t.length > 1 && ['da', 'de', 'do', 'das', 'dos', 'e'].indexOf(t) === -1;
+    });
+  }
+
+  /**
+   * Find the teacher of a form answer. Tries, in order, and only accepts a unique hit:
+   * same name; one name contained in the other with the same first name; same first and last
+   * name; e-mail local part equal to two of the teacher's names ("docenteexemplo@").
+   * @returns {{teacher:object|null, how:string}}
+   */
+  function matchTeacher(name, email, teachers) {
+    const nt = nameTokens(name);
+    if (!nt.length) return { teacher: null, how: 'nome vazio' };
+    const tk = teachers.map(function (t) { return { t: t, k: nameTokens(t.name || ((t.firstname || '') + ' ' + (t.lastname || ''))) }; })
+      .filter(function (x) { return x.k.length; });
+    const sub = function (a, b) { return a.every(function (x) { return b.indexOf(x) !== -1; }); };
+    const tests = [
+      ['exato', function (x) { return x.k.join(' ') === nt.join(' '); }],
+      ['aproximado', function (x) { return x.k[0] === nt[0] && (sub(nt, x.k) || sub(x.k, nt)); }],
+      ['primeiro e último nome', function (x) { return x.k[0] === nt[0] && x.k[x.k.length - 1] === nt[nt.length - 1]; }]
+    ];
+    for (let i = 0; i < tests.length; i += 1) {
+      const hits = tk.filter(tests[i][1]);
+      if (hits.length === 1) return { teacher: hits[0].t, how: tests[i][0] };
+      if (hits.length > 1 && i === 0) return { teacher: null, how: 'mais de um professor com esse nome' };
+    }
+    const local = String(email || '').split('@')[0].toLowerCase().replace(/[^a-z]/g, '');
+    if (local) {
+      const hits = tk.filter(function (x) {
+        return x.k.some(function (a) { return x.k.some(function (b) { return a !== b && a + b === local; }); });
+      });
+      if (hits.length === 1) return { teacher: hits[0].t, how: 'e-mail' };
+    }
+    return { teacher: null, how: 'não encontrado' };
+  }
+
+  /**
+   * Parse the preferences form export (Google Forms CSV, header in row 1).
+   * Columns by letter: A data/hora, B e-mail, C nome, D regra, E/H preparação (Regra 1/2),
+   * I jornada 8h, J consecutivos, G/L/Q abdicar, M/N/O turnos (Regra 3), R preparação (Capacitação).
+   */
+  function parsePreferences(text, source) {
+    const rows = parseCsv(text).filter(function (r) { return r.some(function (c) { return String(c).trim(); }); });
+    if (!rows.length) throw new Error('arquivo vazio');
+    const header = rows[0];
+    const c = function (letter) { return colIndex(letter); };
+    const warnings = [];
+    if (!/regra/i.test(header[c('D')] || '')) warnings.push('Coluna D não parece ser a escolha da regra: "' + String(header[c('D')] || '').slice(0, 60) + '"');
+    if (!/prepara/i.test(header[c('E')] || '')) warnings.push('Coluna E não parece ser o dia de preparação.');
+    const answers = rows.slice(1).map(function (r, i) {
+      const cell = function (letter) { return String(r[c(letter)] || '').replace(/\s+/g, ' ').trim(); };
+      const ruleText = cell('D');
+      const rule = /^regra geral 1/i.test(ruleText) ? 'r1' : /^regra geral 2/i.test(ruleText) ? 'r2'
+        : /^regra geral 3/i.test(ruleText) ? 'r3' : /^capacita/i.test(ruleText) ? 'cap' : null;
+      return {
+        line: i + 2, at: cell('A'), email: cell('B'), name: cell('C'), rule: rule, ruleText: ruleText,
+        prep: parseWeekdays(rule === 'r2' ? cell('H') : rule === 'cap' ? cell('R') : cell('E')),
+        h8: normalizeText(cell('I')) === 'sim',
+        noBlocks: /nao quero/.test(normalizeText(cell('J'))),
+        waive: !!(cell('G') || cell('L') || cell('Q')),
+        shifts: { manha: parseWeekdays(cell('M')), tarde: parseWeekdays(cell('N')), noite: parseWeekdays(cell('O')) }
+      };
+    }).filter(function (a) { return a.name; });
+    return { source: source || null, answers: answers, warnings: warnings };
+  }
+
+  /** "20/10/2026 06:32:25" -> sortable number (0 when unparseable). */
+  function formTime(value) {
+    const m = String(value).match(/(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/);
+    return m ? Number(m[3] + m[2] + m[1] + m[4] + m[5] + m[6]) : 0;
+  }
+
+  /**
+   * Plan: for every teacher who answered, the managed relations (Regra Geral 1, Regra Geral 2 and
+   * its two extras, every "Preparação …") must contain them exactly where the form says.
+   * Teachers who did not answer are left as they are. Every mismatch is reported.
+   */
+  async function planPreferences() {
+    if (!S.prefsCsv) return;
+    S.busy = true;
+    render();
+    try {
+      const t = await fetchTables({ teachers: ['id', 'short', 'name', 'firstname', 'lastname', 'timeoff'],
+        cardrelationships: ['id', 'note', 'typ', 'teacherids', 'disabled'] });
+      const teachers = t.teachers || [];
+      const relations = t.cardrelationships || [];
+      const relByKey = keyIndex(relations, function (r) { return r.note; });
+      const issues = [];
+      const info = [];
+      const shortOf = {};
+      teachers.forEach(function (x) { shortOf[x.id] = x.short || x.name; });
+
+      // Managed relations: the general rules plus every "Preparação …".
+      const managed = {};
+      Object.keys(PREF_RULES).forEach(function (k) {
+        const r = relByKey.get(PREF_RULES[k]);
+        if (r) managed[r.id] = r;
+        else issues.push('Relação "' + PREF_RULES[k] + '" não existe no EduPage.');
+      });
+      relations.forEach(function (r) { if (/^prepara/i.test(normalizeText(r.note))) managed[r.id] = r; });
+      // Notes are the key: two managed relations with the same note are ambiguous.
+      const seenNote = {};
+      Object.keys(managed).forEach(function (id) {
+        const k = matchKey(managed[id].note);
+        if (seenNote[k]) issues.push('Duas relações com a nota "' + managed[id].note.trim() + '" (' + seenNote[k] + ', ' + id +
+          ') — quem escolher essa opção fica de fora; apague ou renomeie uma no EduPage.');
+        else seenNote[k] = id;
+      });
+
+      // One answer per teacher (latest wins).
+      const byTeacher = {};
+      S.prefsCsv.answers.forEach(function (a) {
+        const label = a.name + ' (linha ' + a.line + ')';
+        if (!a.rule) { issues.push(label + ': regra não reconhecida na coluna D'); return; }
+        const m = matchTeacher(a.name, a.email, teachers);
+        if (!m.teacher) { issues.push(label + ': professor ' + m.how + ' no EduPage'); return; }
+        if (m.how !== 'exato') info.push(label + ' → ' + shortOf[m.teacher.id] + ' (casado por ' + m.how + ')');
+        const prev = byTeacher[m.teacher.id];
+        if (prev) {
+          const keep = formTime(a.at) >= formTime(prev.answer.at) ? a : prev.answer;
+          issues.push(shortOf[m.teacher.id] + ': respondeu mais de uma vez — vale a resposta de ' + keep.at);
+          byTeacher[m.teacher.id] = { teacher: m.teacher, answer: keep };
+          return;
+        }
+        byTeacher[m.teacher.id] = { teacher: m.teacher, answer: a };
+      });
+
+      // Expected managed relations per answered teacher.
+      const want = {};   // relationId -> {teacherId: true}
+      const timeoffItems = [];   // Regra Geral 3 → teachers.timeoff
+      const perTeacher = [];
+      Object.keys(managed).forEach(function (id) { want[id] = {}; });
+      const put = function (note, tid, label) {
+        const r = relByKey.get(note);
+        if (!r) {
+          issues.push(label + ': relação "' + note + '" ' + (relByKey.count(note) > 1 ? 'aparece mais de uma vez' : 'não existe') + ' no EduPage');
+          return null;
+        }
+        if (!want[r.id]) { want[r.id] = {}; managed[r.id] = r; }
+        want[r.id][tid] = true;
+        return r.note.trim();
+      };
+      Object.keys(byTeacher).forEach(function (tid) {
+        const a = byTeacher[tid].answer;
+        const label = shortOf[tid];
+        const got = [];
+        if (a.rule === 'r1' || a.rule === 'r2' || a.rule === 'cap') {
+          got.push(put(a.rule === 'r1' ? PREF_RULES.r1 : a.rule === 'r2' ? PREF_RULES.r2 : PREF_RULES.cap, tid, label));
+          if (a.rule === 'r2' && a.h8) got.push(put(PREF_RULES.r2h8, tid, label));
+          if (a.rule === 'r2' && a.noBlocks) got.push(put(PREF_RULES.r2blocks, tid, label));
+          if (a.prep.length) got.push(put(prepNote(a.prep), tid, label));
+          else issues.push(label + ': ' + ({ r1: 'Regra 1', r2: 'Regra 2', cap: 'Capacitação' })[a.rule] + ' sem dia de preparação marcado');
+        } else if (a.rule === 'r3') {
+          const n = a.shifts.manha.length + a.shifts.tarde.length + a.shifts.noite.length;
+          if (n > 3) issues.push(label + ': Regra 3 com ' + n + ' turnos (máximo 3)');
+          if (a.shifts.manha.indexOf(0) !== -1 && a.shifts.noite.indexOf(4) !== -1) issues.push(label + ': Regra 3 com segunda-manhã E sexta-noite');
+          const next = shiftsTimeoff(a.shifts);
+          const cur = byTeacher[tid].teacher.timeoff || [];
+          timeoffItems.push({ id: tid, short: label, shifts: shiftsLabel(a.shifts), before: cur, after: next,
+            changed: JSON.stringify(cur) !== JSON.stringify(next) });
+        }
+        if (a.waive) info.push(label + ': abdicou do dia de preparação → fora de "' + PREF_RULES.guarantee + '"');
+        else got.push(put(PREF_RULES.guarantee, tid, label));
+        perTeacher.push({ id: tid, short: label, rule: a.rule, relations: got.filter(Boolean) });
+      });
+
+      // Build the per-relation diff; only teachers who answered are added/removed.
+      const answered = {};
+      Object.keys(byTeacher).forEach(function (tid) { answered[tid] = true; });
+      const items = Object.keys(managed).map(function (id) {
+        const r = managed[id];
+        const before = (r.teacherids || []).filter(Boolean);
+        const kept = before.filter(function (tid) { return !answered[tid] || want[id][tid]; });
+        const added = Object.keys(want[id]).filter(function (tid) { return before.indexOf(tid) === -1; });
+        const after = kept.concat(added);
+        const removed = before.filter(function (tid) { return after.indexOf(tid) === -1; });
+        // Every managed relation is switched off when nobody is left in it, on otherwise.
+        const disabledBefore = !!r.disabled;
+        const disabledAfter = after.length === 0;
+        return { id: id, note: r.note.trim(), before: r.teacherids || [], after: after,
+          added: added.map(function (x) { return shortOf[x]; }), removed: removed.map(function (x) { return shortOf[x]; }),
+          disabledBefore: disabledBefore, disabledAfter: disabledAfter,
+          changed: added.length + removed.length > 0 || disabledBefore !== disabledAfter };
+      }).sort(function (a, b) { return a.note.localeCompare(b.note); });
+
+      const noAnswer = teachers.filter(function (x) { return !byTeacher[x.id]; }).map(function (x) { return shortOf[x.id]; });
+      S.prefPlan = {
+        items: items,
+        toUpdate: items.filter(function (i) { return i.changed; }),
+        timeoffItems: timeoffItems,
+        timeoffToUpdate: timeoffItems.filter(function (i) { return i.changed; }),
+        issues: issues,
+        info: info,
+        perTeacher: perTeacher,
+        answered: Object.keys(byTeacher).length,
+        noAnswer: noAnswer
+      };
+      S.message = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao comparar preferências: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: back up teacherids, write, verify each relation, keep undo. */
+  async function applyPreferences() {
+    const items = S.prefPlan.toUpdate.slice();
+    const toff = S.prefPlan.timeoffToUpdate.slice();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Atualizando ' + items.length + ' relação(ões) e o tempo livre de ' + toff.length + ' professor(es)…' };
+    render();
+    S.prefBackup = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName,
+      relations: items.map(function (i) { return { id: i.id, note: i.note, teacherids: i.before, disabled: i.disabledBefore }; }),
+      timeoff: toff.map(function (i) { return { id: i.id, short: i.short, timeoff: i.before }; }) };
+    downloadJson('audit-preferences-before-' + fileStamp() + '.json', S.prefBackup);
+    try {
+      const res = await writeRelationTeachers(items.map(function (i) {
+        return { id: i.id, note: i.note, value: i.after, before: i.before, disabled: i.disabledAfter };
+      }), 'set-relation-teachers');
+      const res2 = await writeTeacherTimeoff(toff.map(function (i) { return { id: i.id, short: i.short, value: i.after, before: i.before }; }), 'rule3-timeoff');
+      const failed = res.failed.concat(res2.failed);
+      S.message = failed.length
+        ? { kind: 'error', text: 'Gravado, mas a conferência falhou para: ' + failed.join(', ') }
+        : { kind: 'ok', text: 'Pronto: ' + items.length + ' relação(ões) e ' + toff.length + ' tempo(s) livre(s) atualizados e conferidos.' };
+      if (!failed.length) await planPreferences();
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. Use "Desfazer".' };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: restore teacherids from the backup. */
+  async function undoPreferences() {
+    S.busy = true;
+    render();
+    try {
+      const res = await writeRelationTeachers(S.prefBackup.relations.map(function (r) {
+        return { id: r.id, note: r.note, value: r.teacherids, before: null, disabled: r.disabled };
+      }), 'undo-relation-teachers');
+      const res2 = await writeTeacherTimeoff(S.prefBackup.timeoff.map(function (r) {
+        return { id: r.id, short: r.short, value: r.timeoff, before: null };
+      }), 'undo-rule3-timeoff');
+      const failed = res.failed.concat(res2.failed);
+      S.message = failed.length
+        ? { kind: 'error', text: 'Desfazer não conferiu para: ' + failed.join(', ') }
+        : { kind: 'ok', text: 'Desfeito: relações e tempos livres anteriores restaurados.' };
+      if (!failed.length) { S.prefBackup = null; await planPreferences(); }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /**
+   * Write `cardrelationships.teacherids` (field-level merge, docs/api-behavior.md §7b) and verify
+   * each row by re-fetch (blank "" entries are ignored when comparing).
+   */
+  async function writeRelationTeachers(items, action) {
+    for (let i = 0; i < items.length; i += CHUNK) {
+      await send({ op: 'update', data: { table: 'cardrelationships', rows: items.slice(i, i + CHUNK).map(function (it) {
+        const row = { id: it.id, teacherids: it.value };
+        if (typeof it.disabled === 'boolean') row.disabled = it.disabled;
+        return row;
+      }) } });
+    }
+    const now = (await fetchTables({ cardrelationships: ['id', 'teacherids', 'disabled'] })).cardrelationships || [];
+    const norm = function (a) { return (a || []).filter(Boolean).slice().sort().join(','); };
+    const failed = [];
+    items.forEach(function (it) {
+      const row = now.find(function (r) { return r.id === it.id; });
+      const ok = !!row && norm(row.teacherids) === norm(it.value) &&
+        (typeof it.disabled !== 'boolean' || !!row.disabled === it.disabled);
+      if (!ok) failed.push(it.note);
+      S.audit.push({ at: new Date().toISOString(), action: action, ttgpid: S.ttgpid, doc: S.docName,
+        relationId: it.id, note: it.note, before: it.before, after: row ? row.teacherids : null,
+        disabled: row ? !!row.disabled : null, verifyOk: ok });
+    });
+    return { failed: failed };
+  }
+
+  /** Write teachers.timeoff (merge; only timeoff is sent) and verify each row by re-fetch. */
+  async function writeTeacherTimeoff(items, action) {
+    for (let i = 0; i < items.length; i += CHUNK) {
+      await send({ op: 'update', data: { table: 'teachers', rows: items.slice(i, i + CHUNK).map(function (it) {
+        return { id: it.id, timeoff: it.value };
+      }) } });
+    }
+    const now = items.length ? (await fetchTables({ teachers: ['id', 'timeoff'] })).teachers || [] : [];
+    const failed = [];
+    items.forEach(function (it) {
+      const row = now.find(function (r) { return r.id === it.id; });
+      const ok = !!row && JSON.stringify(row.timeoff) === JSON.stringify(it.value);
+      if (!ok) failed.push(it.short);
+      S.audit.push({ at: new Date().toISOString(), action: action, ttgpid: S.ttgpid, doc: S.docName,
+        teacherId: it.id, short: it.short, before: it.before, after: row ? row.timeoff : null, verifyOk: ok });
+    });
+    return { failed: failed };
+  }
+
+  /** Read the preferences form CSV and compare right away (read-only). */
+  async function onPrefsFile(files) {
+    const file = files && files[0];
+    if (!file) return;
+    try {
+      S.prefsCsv = parsePreferences(await readText(file), file.name);
+      S.prefPlan = null;
+      S.message = null;
+    } catch (e) {
+      S.prefsCsv = null;
+      S.message = { kind: 'error', text: file.name + ': ' + e.message };
+    }
+    render();
+    if (S.prefsCsv && S.gsh) await planPreferences();
+  }
+
   // ---------------------------------------------------------------- files
 
   /** YYYYMMDD-HHMMSS for file names. */
@@ -1580,14 +1967,15 @@
     { id: 'teachers', label: 'Professores' },
     { id: 'subjects', label: 'Disciplinas' },
     { id: 'rooms', label: 'Salas' },
-    { id: 'subjectRooms', label: 'Salas × Disc.' }
+    { id: 'subjectRooms', label: 'Salas × Disc.' },
+    { id: 'prefs', label: 'Preferências' }
   ];
 
   /** Panel stylesheet. One accent (blue) for actions, amber only for writes, muted everything else. */
   const CSS = [
     ':host{all:initial}',
     '*{box-sizing:border-box}',
-    '.panel{position:fixed;right:16px;bottom:16px;width:440px;max-height:82vh;display:flex;flex-direction:column;',
+    '.panel{position:fixed;right:16px;bottom:16px;width:480px;max-height:82vh;display:flex;flex-direction:column;',
     'background:#0f1117;color:#e5e7eb;border:1px solid #273449;border-radius:14px;z-index:2147483646;',
     'font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;box-shadow:0 16px 48px rgba(0,0,0,.5);overflow:hidden}',
     '.hdr{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:move;border-bottom:1px solid #1f2937}',
@@ -1600,7 +1988,7 @@
     '.icon{margin-left:auto;background:none;border:none;color:#9ca3af;font-size:16px;line-height:1;padding:2px 6px;cursor:pointer;border-radius:6px}',
     '.icon:hover{background:#1f2937;color:#e5e7eb}',
     '.tabs{display:flex;gap:2px;padding:6px 8px 0;border-bottom:1px solid #1f2937}',
-    '.tab{flex:1;background:none;border:none;border-bottom:2px solid transparent;color:#9ca3af;padding:7px 4px 8px;',
+    '.tab{flex:1;background:none;border:none;border-bottom:2px solid transparent;color:#9ca3af;padding:7px 2px 8px;',
     'font:inherit;font-size:12px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}',
     '.tab:hover{color:#e5e7eb}.tab.on{color:#f8fafc;border-bottom-color:#3b82f6}',
     '.badge{font-size:10.5px;min-width:17px;padding:0 5px;border-radius:99px;background:#1f2937;color:#cbd5e1;text-align:center}',
@@ -1683,7 +2071,8 @@
       // Hidden file inputs, triggered by the visible buttons.
       '<input type="file" id="fileDist" multiple accept=".csv,text/csv,.json,application/json" hidden>' +
       '<input type="file" id="fileRooms" accept=".csv,text/csv" hidden>' +
-      '<input type="file" id="fileSubjectRooms" accept=".csv,text/csv" hidden>';
+      '<input type="file" id="fileSubjectRooms" accept=".csv,text/csv" hidden>' +
+      '<input type="file" id="filePrefs" accept=".csv,text/csv" hidden>';
     UI.shadow = shadow;
     UI.panel = shadow.getElementById('panel');
     UI.hdr = shadow.getElementById('hdr');
@@ -1699,6 +2088,7 @@
     bindFile('fileDist', function (files) { onCsvFiles(files); });
     bindFile('fileRooms', function (files) { onRoomFile('rooms', files && files[0]); });
     bindFile('fileSubjectRooms', function (files) { onRoomFile('subjectRooms', files && files[0]); });
+    bindFile('filePrefs', function (files) { onPrefsFile(files); });
     shadow.addEventListener('click', function (ev) {
       const btn = ev.target.closest('[data-action]');
       if (btn && !btn.disabled) onAction(btn.getAttribute('data-action'), btn);
@@ -1768,7 +2158,8 @@
           createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects,
           renameShorts: applyRenameShorts, undoRenameShorts: undoRenameShorts,
           createRooms: applyCreateRooms, undoRooms: undoCreateRooms,
-          assignRooms: applySubjectRooms, undoAssignRooms: undoSubjectRooms
+          assignRooms: applySubjectRooms, undoAssignRooms: undoSubjectRooms,
+          applyPrefs: applyPreferences, undoPrefs: undoPreferences
         }[pending && pending.kind];
         return run ? run() : render();
       }
@@ -1812,6 +2203,18 @@
           S.docName + '"? As salas atuais delas são substituídas; um backup é baixado antes.');
       case 'undoAssignRooms':
         return ask('undoAssignRooms', 'Restaurar as salas anteriores de ' + S.subjectRoomsBackup.subjects.length + ' disciplina(s)?');
+      case 'planPrefs':
+        S.message = null;
+        return planPreferences();
+      case 'applyPrefs': {
+        const p = S.prefPlan;
+        return ask('applyPrefs', 'Atualizar os professores de ' + p.toUpdate.length + ' relação(ões) e o tempo livre (Regra 3) de ' +
+          p.timeoffToUpdate.length + ' professor(es) em "' + S.docName + '"? Um backup é baixado antes.');
+      }
+      case 'undoPrefs':
+        return ask('undoPrefs', 'Restaurar as relações e os tempos livres de antes?');
+      case 'prefIssuesCopy':
+        return copyText(S.prefPlan ? S.prefPlan.issues.concat(S.prefPlan.info).join('\n') : '', 'Relatório copiado.');
       case 'openResolver':
         return openResolver();
       case 'resolverClose':
@@ -1964,6 +2367,10 @@
     if (id === 'teachers') { const n = restrictedTeachers().length; return S.teachers.length ? [n || '✓', n ? 'warn' : 'ok'] : null; }
     if (id === 'subjects' && S.subjectPlan) { const n = S.subjectPlan.toCreate.length + S.subjectPlan.toRename.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'rooms' && S.roomPlan) { const n = S.roomPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'prefs' && S.prefPlan) {
+      const n = S.prefPlan.toUpdate.length + S.prefPlan.timeoffToUpdate.length;
+      return [n || '✓', n ? 'warn' : 'ok'];
+    }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
       const p = S.subjectRoomPlan;
       const n = p.toUpdate.length;
@@ -1991,7 +2398,7 @@
     });
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms })[S.tab]();
+    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs })[S.tab]();
     renderFooter();
   }
 
@@ -2022,7 +2429,7 @@
   /** Tab "Professores". */
   function renderTeachers() {
     const restricted = restrictedTeachers();
-    add(UI.body, el('p', 'lede', 'Deixa todos os professores disponíveis em todos os períodos.'));
+    add(UI.body, el('p', 'lede', 'Deixa todos os professores disponíveis em todos os períodos. Atenção: isso apaga também os turnos da Regra 3 (aba Preferências).'));
     if (S.loading && !S.teachers.length) { add(UI.body, el('div', 'empty', 'Lendo professores…')); return; }
     add(UI.body,
       kpis([[S.teachers.length, 'professores'], [restricted.length, 'com restrição', restricted.length ? 'warn' : 'ok']]),
@@ -2185,6 +2592,54 @@
       p.issues.length ? ['Copiar inconsistências', 'issuesCopy'] : null,
       manualCount ? ['Limpar ' + manualCount + ' casamento(s) manual(is)', 'clearManual', null, locked()] : null,
       S.subjectRoomsBackup ? ['Desfazer salas', 'undoAssignRooms', 'danger', locked()] : null
+    ]));
+  }
+
+  /** Tab "Preferências": preferences form → relation members + Regra 3 timeoff. */
+  function renderPrefs() {
+    add(UI.body, el('p', 'lede', 'Regra 1/2 e dia de preparação → professores das relações · Regra 3 → tempo livre do professor.'));
+    const P = S.prefsCsv;
+    add(UI.body, picker('filePrefs', 'Escolher CSV do formulário…', P ? ['Formulário · ' + P.answers.length + ' respostas'] : []));
+    if (!P) { add(UI.body, el('div', 'empty', 'Respostas do "Formulário para Coleta de Preferências" (CSV do Google Forms).')); return; }
+    const p = S.prefPlan;
+    if (!p) { add(UI.body, button('Comparar com o EduPage', 'planPrefs', 'secondary', locked())); return; }
+    add(UI.body, kpis([
+      [p.answered, 'casadas'],
+      [p.toUpdate.length, 'relações a alterar', p.toUpdate.length ? 'warn' : 'ok'],
+      [p.timeoffToUpdate.length, 'tempos livres (R3)', p.timeoffToUpdate.length ? 'warn' : 'ok'],
+      [p.issues.length, 'inconsistências', p.issues.length ? 'warn' : 'ok']
+    ]));
+    if (p.issues.length) {
+      const c = el('div', 'callout');
+      c.appendChild(el('span', null, p.issues.length + ' inconsistência(s): professores não encontrados ou respostas incompatíveis. Elas ficam de fora.'));
+      add(UI.body, c);
+    }
+    add(UI.body,
+      fold('Inconsistências', p.issues.length, function (c) { c.appendChild(list(p.issues)); }, true),
+      fold('Mudanças nas relações', p.toUpdate.length, function (c) {
+        c.appendChild(table(['Relação', 'Entram', 'Saem', ''], p.toUpdate.map(function (it) {
+          const state = it.disabledBefore === it.disabledAfter ? '' : (it.disabledAfter ? 'desativa' : 'ativa');
+          return { cells: [it.note, { text: it.added.join(', ') || '—', cls: 'k' }, it.removed.join(', ') || '—',
+            state ? { node: el('span', 'tag' + (it.disabledAfter ? '' : ' new'), state) } : ''] };
+        }), ['34%', '28%', '24%', '14%']));
+      }),
+      fold('Tempo livre — Regra 3', p.timeoffItems.length, function (c) {
+        c.appendChild(table(['Professor', 'Turnos indisponíveis', ''], p.timeoffItems.map(function (it) {
+          return { cls: it.changed ? null : 'mute', cells: [{ text: it.short, cls: 'k' }, it.shifts,
+            { node: el('span', 'tag' + (it.changed ? ' new' : ''), it.changed ? 'muda' : 'igual') }] };
+        }), ['30%', '56%', '14%']));
+      }),
+      fold('Avisos e casamentos aproximados', p.info.length, function (c) { c.appendChild(list(p.info)); }),
+      fold('Professores sem resposta (não alterados)', p.noAnswer.length, function (c) { c.appendChild(list(p.noAnswer)); }),
+      fold('Avisos do arquivo', P.warnings.length, function (c) { c.appendChild(list(P.warnings)); }, true));
+    const n = p.toUpdate.length + p.timeoffToUpdate.length;
+    add(UI.body, n
+      ? button('Aplicar preferências (' + p.toUpdate.length + ' relações · ' + p.timeoffToUpdate.length + ' tempos livres)', 'applyPrefs', 'primary', locked())
+      : el('div', 'done', '✓ Relações e tempos livres já estão como no formulário'));
+    add(UI.body, links([
+      ['Comparar de novo', 'planPrefs', null, locked()],
+      (p.issues.length || p.info.length) ? ['Copiar relatório', 'prefIssuesCopy'] : null,
+      S.prefBackup ? ['Desfazer', 'undoPrefs', 'danger', locked()] : null
     ]));
   }
 
