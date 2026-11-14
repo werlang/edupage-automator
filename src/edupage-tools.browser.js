@@ -2077,7 +2077,7 @@
       subjects.forEach(function (s) { subjectById[s.id] = s; });
       const teacherCache = {};
       const issues = [], info = [], noTeacher = [];
-      const recsByKey = {}, keyOrder = [], order = [], turmaCases = [], seenTurmaCase = {};
+      const recsByKey = {}, keyOrder = [], order = [], turmaCases = [], eadOnly = [], seenTurmaCase = {};
       let offered = 0, otherSem = 0;
       ensureManualMap();
 
@@ -2094,8 +2094,10 @@
           issues.push(where + ': disciplina "' + subjectName + '" ' + (subjectByKey.count(subjectName) ? 'aparece mais de uma vez' : 'não existe') + ' no EduPage (aba Disciplinas).');
           return;
         }
+        // Only presential periods enter the timetable: a 100% EAD row has no lesson.
         const total = d.totalPeriodosSemanais;
         const duration = total === null || total === undefined ? null : total - (d.duracaoEad || 0);
+        if (duration === 0) { eadOnly.push(where + ' — ' + total + ' período(s), todos EAD'); return; }
         if (duration === null || !Number.isInteger(duration) || duration < 1) {
           issues.push(where + ': duração inválida (total ' + total + ', EAD ' + d.duracaoEad + ').');
           return;
@@ -2224,7 +2226,7 @@
       S.lessonPlan = {
         semester: sem, offered: offered, otherSemester: otherSem, items: order,
         toCreate: order.filter(function (it) { return !it.existingId; }),
-        issues: issues, info: info, noTeacher: noTeacher, cases: cases, turmaCases: turmaCases,
+        issues: issues, info: info, noTeacher: noTeacher, cases: cases, turmaCases: turmaCases, eadOnly: eadOnly,
         turmaPending: turmaCases.filter(function (c) { return !c.decided; }).length,
         undecided: cases.filter(function (c) { return !c.decided; }).length, existingLessons: (t.lessons || []).length
       };
@@ -3107,6 +3109,7 @@
       }),
       warningsFold([
         ['Sem professor na planilha (criadas sem professor)', p.noTeacher],
+        ['Só EAD — sem aula no horário', p.eadOnly],
         ['Avisos', p.info]
       ]));
     add(UI.body, p.toCreate.length
