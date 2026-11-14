@@ -86,6 +86,7 @@
     csv: null,
     subjectPlan: null,
     createdSubjects: null,
+    renameBackup: null,
     roomsCsv: null,
     roomPlan: null,
     createdRooms: null,
@@ -636,10 +637,14 @@
    *   "Matemática II" -> "MatII").
    * - Connectors (de, da, à, e, para, …) and punctuation are ignored; "Pré-Cálculo" is one word.
    * - Accents are removed ("Cálculo I" -> "CalI").
+   * - `ext` = {wordIndex: letters} uses more letters of one word, to break ties
+   *   ("Equações Diferenciais" with {1: 3} -> "EDif").
    * @param {string} name
+   * @param {Object<number, number>} [ext]
    * @returns {string}
    */
-  function subjectShort(name) {
+  function subjectShort(name, ext) {
+    ext = ext || {};
     const tokens = String(name).split(/\s+/)
       .map(function (t) { return t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''); })
       .filter(Boolean);
@@ -647,18 +652,67 @@
     const words = tokens.filter(function (t) {
       return !isRoman(t) && STOPWORDS.indexOf(t.toLowerCase()) === -1;
     });
-    let base;
-    if (words.length === 1) {
-      const letters = words[0].replace(/[^\p{L}\p{N}]/gu, '');
-      // An all-caps word is already an acronym ("TCC I" -> "TCCI").
-      base = /^\p{Lu}{2,}$/u.test(letters)
-        ? letters
-        : letters.charAt(0).toUpperCase() + letters.slice(1, 3).toLowerCase();
-    } else {
-      base = words.map(function (w) { return w.charAt(0).toUpperCase(); }).join('');
-    }
+    // Letters taken from word i: 1 for several words, 3 for a single word, more when tie-breaking.
+    const take = function (w, i) {
+      const letters = w.replace(/[^\p{L}\p{N}]/gu, '');
+      if (/^\p{Lu}{2,}$/u.test(letters)) return letters;   // acronym ("TCC I" -> "TCCI")
+      const n = ext[i] || (words.length === 1 ? 3 : 1);
+      return letters.charAt(0).toUpperCase() + letters.slice(1, n).toLowerCase();
+    };
+    const base = words.map(take).join('');
     // Abbreviations carry no accents ("Cálculo I" -> "CalI").
     return (base + romans.join('')).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  }
+
+  /**
+   * Break abbreviation ties among planned subjects. For each group sharing a short (existing
+   * subjects keep theirs), give the NEW ones more letters of one word — last word first, then the
+   * previous ones — until every short in the plan is unique: "ECA3-ED" ×2 -> "ECA3-EDif", "ECA3-EDig".
+   * Mutates `items[].short`; returns ["old → new (name)", …] for the report.
+   */
+  function disambiguateShorts(items) {
+    const eff = function (it) { return it.existingId ? (it.existingShort || it.short) : it.short; };
+    const groups = {};
+    items.forEach(function (it) { const k = normalizeText(eff(it)); (groups[k] = groups[k] || []).push(it); });
+    const changes = [];
+    Object.keys(groups).forEach(function (k) {
+      const group = groups[k];
+      const fresh = group.filter(function (it) { return it.base && (!it.existingId || it.renamable); });
+      if (group.length < 2 || !fresh.length) return;
+      const others = {};
+      items.forEach(function (it) { if (group.indexOf(it) === -1) others[normalizeText(eff(it))] = true; });
+      group.filter(function (it) { return fresh.indexOf(it) === -1; }).forEach(function (it) { others[normalizeText(eff(it))] = true; });
+      const wordsOf = function (it) {
+        return String(it.base).split(/\s+/).map(function (t) { return t.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''); })
+          .filter(function (t) { return t && !isRoman(t) && STOPWORDS.indexOf(t.toLowerCase()) === -1; }).length;
+      };
+      // Try the same word position in every name, from the last position they all have back to the
+      // first ("Equações Diferenciais"/"Eletrônica Digital" -> position 1: Dif/Dig;
+      // "Fundamentos … infantil"/"Filosofia … I" -> position 0: Fu/Fi).
+      const minWords = Math.min.apply(null, fresh.map(wordsOf));
+      for (let idx = minWords - 1; idx >= 0; idx -= 1) {
+        for (let n = 2; n <= 8; n += 1) {
+          const cand = fresh.map(function (it) {
+            const ext = {};
+            ext[idx] = wordsOf(it) === 1 ? 3 + n - 1 : n;
+            return it.prefix + '-' + subjectShort(it.base, ext);
+          });
+          const keys = cand.map(normalizeText);
+          const unique = keys.every(function (x, i) { return keys.indexOf(x) === i && !others[x]; });
+          if (unique) {
+            fresh.forEach(function (it, i) {
+              const from = it.existingId ? it.existingShort : it.short;
+              if (cand[i] === from) return;
+              changes.push(from + ' → ' + cand[i] + ' (' + it.name + (it.existingId ? ', já cadastrada' : '') + ')');
+              it.short = cand[i];
+              if (it.existingId) it.rename = { from: from, to: cand[i] };
+            });
+            return;
+          }
+        }
+      }
+    });
+    return changes;
   }
 
   /** Accent-insensitive lowercase for name matching. */
@@ -775,16 +829,22 @@
         const paired = !!(tc && tc.prefixo);
         const separate = paired ? prefix.split('/').map(function (p) { return byKey.get(p + ' - ' + d.disciplina); })
           .filter(Boolean).map(function (x) { return x.id + ' "' + x.name + '"'; }) : [];
-        items.push({ name: name, short: prefix + '-' + subjectShort(d.disciplina),
+        const defaultShort = prefix + '-' + subjectShort(d.disciplina);
+        items.push({ name: name, short: defaultShort, base: d.disciplina, prefix: prefix,
+          // An existing subject whose short is still the one this tool generates may be renamed.
+          renamable: !!hit && normalizeText(hit.short) === normalizeText(defaultShort),
           existingId: hit ? hit.id : null, existingShort: hit ? hit.short : null,
           joint: paired, separate: separate });
       });
+      const renamed = disambiguateShorts(items);
       const shortCount = {};
-      items.forEach(function (it) { shortCount[it.short] = (shortCount[it.short] || 0) + 1; });
+      items.forEach(function (it) { const k = it.existingId && !it.rename ? it.existingShort : it.short; shortCount[k] = (shortCount[k] || 0) + 1; });
       S.subjectPlan = {
         separateDuplicates: items.filter(function (it) { return it.separate && it.separate.length; })
           .map(function (it) { return it.name + ' ← já existem separadas: ' + it.separate.join(', '); }),
         items: items,
+        renamedShorts: renamed,
+        toRename: items.filter(function (it) { return it.rename; }),
         toCreate: items.filter(function (it) { return !it.existingId; }),
         duplicateShorts: Object.keys(shortCount).filter(function (k) { return shortCount[k] > 1; }),
         skipped: skipped
@@ -866,6 +926,64 @@
       S.busy = false;
       render();
     }
+  }
+
+  /** Confirmed: rename tool-generated abbreviations that collided; backup, verify, keep undo. */
+  async function applyRenameShorts() {
+    const items = S.subjectPlan.toRename.map(function (it) { return { id: it.existingId, name: it.name, from: it.rename.from, to: it.rename.to }; });
+    S.busy = true;
+    render();
+    S.renameBackup = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName, subjects: items };
+    downloadJson('audit-subject-shorts-before-' + fileStamp() + '.json', S.renameBackup);
+    try {
+      const failed = await writeSubjectShorts(items.map(function (i) { return { id: i.id, name: i.name, short: i.to }; }), 'rename-short');
+      S.message = failed.length
+        ? { kind: 'error', text: 'Gravado, mas a conferência falhou para: ' + failed.join(', ') }
+        : { kind: 'ok', text: 'Pronto: ' + items.length + ' abreviação(ões) corrigida(s) e conferida(s).' };
+      if (!failed.length) await planSubjects();
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Confirmed: restore the abbreviations from before the rename. */
+  async function undoRenameShorts() {
+    S.busy = true;
+    render();
+    try {
+      const failed = await writeSubjectShorts(S.renameBackup.subjects.map(function (i) { return { id: i.id, name: i.name, short: i.from }; }), 'undo-rename-short');
+      S.message = failed.length
+        ? { kind: 'error', text: 'Desfazer não conferiu para: ' + failed.join(', ') }
+        : { kind: 'ok', text: 'Desfeito: abreviações anteriores restauradas.' };
+      if (!failed.length) { S.renameBackup = null; await planSubjects(); }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** update subjects {id, short} (field merge) and verify each by re-fetch. Returns failed names. */
+  async function writeSubjectShorts(items, action) {
+    for (let i = 0; i < items.length; i += CHUNK) {
+      await send({ op: 'update', data: { table: 'subjects', rows: items.slice(i, i + CHUNK).map(function (it) {
+        return { id: it.id, short: it.short };
+      }) } });
+    }
+    const now = (await fetchTables({ subjects: ['id', 'name', 'short'] })).subjects || [];
+    const failed = [];
+    items.forEach(function (it) {
+      const row = now.find(function (r) { return r.id === it.id; });
+      const ok = !!row && row.short === it.short && row.name === it.name;
+      if (!ok) failed.push(it.name);
+      S.audit.push({ at: new Date().toISOString(), action: action, ttgpid: S.ttgpid, doc: S.docName,
+        subjectId: it.id, name: it.name, short: it.short, after: row || null, verifyOk: ok });
+    });
+    return failed;
   }
 
   /**
@@ -1648,6 +1766,7 @@
         const run = {
           apply: applyAllAvailable, undo: applyUndo,
           createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects,
+          renameShorts: applyRenameShorts, undoRenameShorts: undoRenameShorts,
           createRooms: applyCreateRooms, undoRooms: undoCreateRooms,
           assignRooms: applySubjectRooms, undoAssignRooms: undoSubjectRooms
         }[pending && pending.kind];
@@ -1671,6 +1790,10 @@
       case 'createSubjects':
         S.message = null;
         return askCreateSubjects();
+      case 'renameShorts':
+        return ask('renameShorts', 'Corrigir ' + S.subjectPlan.toRename.length + ' abreviação(ões) repetida(s) em "' + S.docName + '"? Um backup é baixado antes.');
+      case 'undoRenameShorts':
+        return ask('undoRenameShorts', 'Restaurar as abreviações de antes?');
       case 'undoSubjects':
         return ask('undoSubjects', 'Apagar as ' + S.createdSubjects.subjects.length +
           ' disciplina(s) criadas agora? Só funciona se nenhuma aula usar elas.');
@@ -1839,7 +1962,7 @@
   /** Badge per tab: what still needs attention. */
   function tabBadge(id) {
     if (id === 'teachers') { const n = restrictedTeachers().length; return S.teachers.length ? [n || '✓', n ? 'warn' : 'ok'] : null; }
-    if (id === 'subjects' && S.subjectPlan) { const n = S.subjectPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'subjects' && S.subjectPlan) { const n = S.subjectPlan.toCreate.length + S.subjectPlan.toRename.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'rooms' && S.roomPlan) { const n = S.roomPlan.toCreate.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
       const p = S.subjectRoomPlan;
@@ -1948,12 +2071,17 @@
         warningsFold([
           ['Fora da criação', p.skipped],
           ['Conjuntas com versões separadas já cadastradas', p.separateDuplicates],
-          ['Abreviações repetidas', p.duplicateShorts],
+          ['Abreviações repetidas (sem solução automática)', p.duplicateShorts],
+          ['Abreviações estendidas para não repetir', p.renamedShorts],
           ['Planilha', S.csv.warnings]
         ]));
       add(UI.body, p.toCreate.length
         ? button('Criar ' + p.toCreate.length + ' disciplina(s)', 'createSubjects', 'primary', locked())
         : el('div', 'done', '✓ Todas as disciplinas já existem'));
+      if (p.toRename.length) {
+        add(UI.body, button('Corrigir ' + p.toRename.length + ' abreviação(ões) repetida(s)', 'renameShorts',
+          p.toCreate.length ? 'secondary' : 'primary', locked()));
+      }
     }
     add(UI.body,
       p ? null : warningsFold([['Planilha', S.csv.warnings]]),
@@ -1964,7 +2092,8 @@
       links([
         p ? ['Comparar de novo', 'planSubjects', null, locked()] : null,
         ['Copiar JSON', 'csvCopy'], ['Baixar JSON', 'csvDownload'],
-        S.createdSubjects ? ['Desfazer criação', 'undoSubjects', 'danger', locked()] : null
+        S.createdSubjects ? ['Desfazer criação', 'undoSubjects', 'danger', locked()] : null,
+        S.renameBackup ? ['Desfazer abreviações', 'undoRenameShorts', 'danger', locked()] : null
       ]));
   }
 
