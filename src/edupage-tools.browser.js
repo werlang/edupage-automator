@@ -1690,6 +1690,10 @@
     return { source: source || null, answers: answers, warnings: warnings };
   }
 
+  /** Answer assumed for a teacher who is in EduPage but not in the form: Regra 1, Segunda OU Sexta. */
+  const DEFAULT_ANSWER = { line: null, at: '', email: '', name: '', rule: 'r1', ruleText: 'padrão (sem resposta)',
+    prep: [0, 4], h8: false, noBlocks: false, waive: false };
+
   /** "20/10/2026 06:32:25" -> sortable number (0 when unparseable). */
   function formTime(value) {
     const m = String(value).match(/(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})/);
@@ -1697,9 +1701,10 @@
   }
 
   /**
-   * Plan: for every teacher who answered, the managed relations (Regra Geral 1, Regra Geral 2 and
-   * its two extras, every "Preparação …") must contain them exactly where the form says.
-   * Teachers who did not answer are left as they are. Every mismatch is reported.
+   * Plan: for every teacher, the managed relations (Regra Geral 1, Regra Geral 2 and its two
+   * extras, Capacitação, Garantia, every "Preparação …") must contain them exactly where the form
+   * says. A teacher registered in EduPage without an answer counts as Regra Geral 1 + "Preparação
+   * Segunda OU Sexta" (DEFAULT_ANSWER). Every mismatch is reported.
    */
   async function planPreferences() {
     if (!S.prefsCsv) return;
@@ -1751,7 +1756,17 @@
         byTeacher[m.teacher.id] = { teacher: m.teacher, answer: a };
       });
 
-      // Expected managed relations per answered teacher.
+      // Teachers registered in EduPage who did not answer: treated as if they had chosen
+      // Regra Geral 1 with preparation "Segunda OU Sexta" (and therefore Garantia de 1 dia Livre).
+      const defaulted = [];
+      teachers.forEach(function (x) {
+        if (byTeacher[x.id]) return;
+        byTeacher[x.id] = { teacher: x, defaulted: true, answer: Object.assign({}, DEFAULT_ANSWER, {
+          prep: DEFAULT_ANSWER.prep.slice(), shifts: { manha: [], tarde: [], noite: [] } }) };
+        defaulted.push(shortOf[x.id]);
+      });
+
+      // Expected managed relations per teacher.
       const want = {};   // relationId -> {teacherId: true}
       const timeoffItems = [];   // Regra Geral 3 → teachers.timeoff
       const perTeacher = [];
@@ -1790,7 +1805,7 @@
         perTeacher.push({ id: tid, short: label, rule: a.rule, relations: got.filter(Boolean) });
       });
 
-      // Build the per-relation diff; only teachers who answered are added/removed.
+      // Build the per-relation diff over every teacher (answered or defaulted).
       const answered = {};
       Object.keys(byTeacher).forEach(function (tid) { answered[tid] = true; });
       const items = Object.keys(managed).map(function (id) {
@@ -1809,7 +1824,7 @@
           changed: added.length + removed.length > 0 || disabledBefore !== disabledAfter };
       }).sort(function (a, b) { return a.note.localeCompare(b.note); });
 
-      const noAnswer = teachers.filter(function (x) { return !byTeacher[x.id]; }).map(function (x) { return shortOf[x.id]; });
+      const noAnswer = defaulted;
       S.prefPlan = {
         items: items,
         toUpdate: items.filter(function (i) { return i.changed; }),
@@ -1818,7 +1833,7 @@
         issues: issues,
         info: info,
         perTeacher: perTeacher,
-        answered: Object.keys(byTeacher).length,
+        answered: Object.keys(byTeacher).length - defaulted.length,
         noAnswer: noAnswer
       };
       S.message = null;
@@ -2934,7 +2949,7 @@
         }), ['30%', '56%', '14%']));
       }),
       fold('Avisos e casamentos aproximados', p.info.length, function (c) { c.appendChild(list(p.info)); }),
-      fold('Professores sem resposta (não alterados)', p.noAnswer.length, function (c) { c.appendChild(list(p.noAnswer)); }),
+      fold('Sem resposta → Regra 1 + Preparação Segunda OU Sexta', p.noAnswer.length, function (c) { c.appendChild(list(p.noAnswer)); }),
       fold('Avisos do arquivo', P.warnings.length, function (c) { c.appendChild(list(P.warnings)); }, true));
     const n = p.toUpdate.length + p.timeoffToUpdate.length;
     add(UI.body, n
