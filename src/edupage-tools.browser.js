@@ -2792,10 +2792,10 @@
 
   /** Tabs, in workflow order. */
   const TABS = [
-    { id: 'teachers', label: 'Professores' },
+    { id: 'teachers', label: 'Profs.' },
     { id: 'subjects', label: 'Disciplinas' },
     { id: 'rooms', label: 'Salas' },
-    { id: 'subjectRooms', label: 'Salas × Disc.' },
+    { id: 'subjectRooms', label: 'Salas×Disc.' },
     { id: 'prefs', label: 'Preferências' },
     { id: 'lessons', label: 'Aulas' },
     { id: 'meetings', label: 'Reuniões' }
@@ -2818,8 +2818,8 @@
     '.icon{margin-left:auto;background:none;border:none;color:#9ca3af;font-size:16px;line-height:1;padding:2px 6px;cursor:pointer;border-radius:6px}',
     '.icon:hover{background:#1f2937;color:#e5e7eb}',
     '.tabs{display:flex;gap:2px;padding:6px 8px 0;border-bottom:1px solid #1f2937}',
-    '.tab{flex:1;background:none;border:none;border-bottom:2px solid transparent;color:#9ca3af;padding:7px 2px 8px;',
-    'font:inherit;font-size:12px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}',
+    '.tab{flex:1 1 auto;background:none;border:none;border-bottom:2px solid transparent;color:#9ca3af;padding:7px 1px 8px;',
+    'font:inherit;font-size:11.5px;letter-spacing:-.1px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}',
     '.tab:hover{color:#e5e7eb}.tab.on{color:#f8fafc;border-bottom-color:#3b82f6}',
     '.badge{font-size:10.5px;min-width:17px;padding:0 5px;border-radius:99px;background:#1f2937;color:#cbd5e1;text-align:center}',
     '.badge.warn{background:#78350f;color:#fde68a}.badge.ok{background:#052e16;color:#86efac}',
