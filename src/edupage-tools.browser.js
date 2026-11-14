@@ -110,7 +110,10 @@
     resolverOpen: false,
     lessonPlan: null,
     createdLessons: null,
-    lessonRoomsBackup: null
+    lessonRoomsBackup: null,
+    meetingPlans: {},
+    meetingBackups: {},
+    meetingData: null
   };
 
   // ---------------------------------------------------------------- page context
@@ -1744,6 +1747,9 @@
         h8: normalizeText(cell('I')) === 'sim',
         noBlocks: /nao quero/.test(normalizeText(cell('J'))),
         waive: !!(cell('G') || cell('L') || cell('Q')),
+        // "Reunião docente (quarta 16h45) conta como dia presencial?" — F (Regra 1), K (Regra 2),
+        // P (Regra 3); Capacitação has no such question.
+        meeting: normalizeText(rule === 'r1' ? cell('F') : rule === 'r2' ? cell('K') : rule === 'r3' ? cell('P') : '') === 'sim',
         shifts: { manha: parseWeekdays(cell('M')), tarde: parseWeekdays(cell('N')), noite: parseWeekdays(cell('O')) }
       };
     }).filter(function (a) { return a.name; });
@@ -2011,13 +2017,14 @@
     try {
       S.prefsCsv = parsePreferences(await readText(file), file.name);
       S.prefPlan = null;
+      S.meetingPlans = {};
       S.message = null;
     } catch (e) {
       S.prefsCsv = null;
       S.message = { kind: 'error', text: file.name + ': ' + e.message };
     }
     render();
-    if (S.prefsCsv && S.gsh) await planPreferences();
+    if (S.prefsCsv && S.gsh) { await planPreferences(); await planMeetings(); }
   }
 
   // ---------------------------------------------------------------- lessons (aulas) from the distribution
@@ -2479,6 +2486,278 @@
     }
   }
 
+  // ---------------------------------------------------------------- reuniões (docente, ensino)
+
+  /**
+   * Weekly meetings: each is one subject without class and one lesson whose single card is
+   * placed and locked at a fixed time and room.
+   *  - docente: teachers = everyone who answered "Sim" (reunião conta como dia presencial, F/K/P).
+   *  - ensino: teachers = the management team, ticked by the operator in the panel (saved per
+   *    timetable; defaults to the teachers already in the lesson).
+   */
+  const MEETINGS = {
+    docente: { subject: 'Reunião Docente', short: 'RD', room: { name: 'Auditório' }, day: 2, dayLabel: 'quarta', startShort: 'T5', duration: 2, source: 'form' },
+    ensino: { subject: 'Reunião de Ensino', short: 'RE', room: { short: 'S05' }, day: 1, dayLabel: 'terça', startShort: 'M5', duration: 2, source: 'manual' }
+  };
+
+  /** Day bitmask (0 = Monday): 2 -> "00100". */
+  function dayMask(day) { return '00000'.split('').map(function (c, i) { return i === day ? '1' : '0'; }).join(''); }
+
+  /** True when a teacher's timeoff blocks any of the given period numbers on that day. */
+  function timeoffBlocks(timeoff, day, periods) {
+    const week = Array.isArray(timeoff) && timeoff[0];
+    const row = Array.isArray(week) ? (week.length === 1 ? week[0] : week[day]) : null;
+    if (row == null) return false;
+    const str = String(row);
+    if (str.length === 1) return str === '0';
+    return periods.some(function (p) { return str.charAt(p) === '0'; });
+  }
+
+  /** localStorage key of the manually ticked teachers of a meeting (per timetable name). */
+  function meetingPickKey(kind) { return 'edu-tools-meeting-' + kind + '-' + (S.docName || S.ttgpid); }
+
+  /** Saved manual selection (teacher ids) or null. Never throws. */
+  function loadMeetingPick(kind) {
+    try { const v = JSON.parse(localStorage.getItem(meetingPickKey(kind)) || 'null'); return Array.isArray(v) ? v : null; } catch (e) { return null; }
+  }
+
+  /** Persist the manual selection. Never throws. */
+  function saveMeetingPick(kind, ids) {
+    try { localStorage.setItem(meetingPickKey(kind), JSON.stringify(ids)); } catch (e) { /* ignore */ }
+  }
+
+  /** Read everything the meeting plans need (one fetch for both meetings). */
+  async function fetchMeetingData() {
+    return fetchTables({
+      subjects: ['id', 'name', 'short'],
+      classrooms: ['id', 'name', 'short'],
+      periods: ['id', 'period', 'short', 'starttime', 'endtime'],
+      teachers: ['id', 'short', 'name', 'firstname', 'lastname', 'timeoff'],
+      lessons: LESSON_FIELDS,
+      cards: ['id', 'lessonid', 'period', 'days', 'weeks', 'classroomids', 'locked']
+    });
+  }
+
+  /** Re-read EduPage and rebuild both meeting plans (read-only). */
+  async function planMeetings() {
+    S.busy = true;
+    render();
+    try {
+      S.meetingData = await fetchMeetingData();
+      Object.keys(MEETINGS).forEach(function (kind) { S.meetingPlans[kind] = buildMeetingPlan(kind, S.meetingData); });
+      S.message = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao planejar as reuniões: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /**
+   * Plan one meeting from fetched data: subject/lesson/card to create or fix and the teacher diff.
+   * Pure apart from reading the form (S.prefsCsv) and the saved manual selection.
+   */
+  function buildMeetingPlan(kind, t) {
+    const M = MEETINGS[kind];
+    const issues = [], info = [];
+    const teachers = t.teachers || [];
+    const shortOf = {};
+    teachers.forEach(function (x) { shortOf[x.id] = x.short || x.name; });
+
+    // Room: by abbreviation, or by name without the "Bloco - " prefix.
+    const rooms = (t.classrooms || []).filter(function (c) {
+      return M.room.short ? normalizeText(c.short) === normalizeText(M.room.short)
+        : matchKey(String(c.name).replace(/^.* - /, '')) === matchKey(M.room.name);
+    });
+    const roomLabel = M.room.short || M.room.name;
+    if (rooms.length !== 1) issues.push(rooms.length ? 'Mais de uma sala "' + roomLabel + '": ' + rooms.map(function (c) { return c.name; }).join(', ') : 'Sala "' + roomLabel + '" não existe no EduPage (aba Salas).');
+    const room = rooms.length === 1 ? rooms[0] : null;
+
+    // Consecutive periods from the start one.
+    const periods = (t.periods || []).slice().sort(function (a, b) { return Number(a.period) - Number(b.period); });
+    const startIdx = periods.findIndex(function (p) { return p.short === M.startShort; });
+    const span = startIdx === -1 ? [] : periods.slice(startIdx, startIdx + M.duration);
+    if (span.length !== M.duration) issues.push('Períodos ' + M.startShort + '… não encontrados no EduPage.');
+    const startPeriod = span.length ? String(span[0].period) : null;
+    const spanLabel = span.map(function (p) { return p.short; }).join('–') + (span.length ? ' (' + span[0].starttime + '–' + span[span.length - 1].endtime + ')' : '');
+
+    // Subject, lesson, card.
+    const subjects = (t.subjects || []).filter(function (x) { return matchKey(x.name) === matchKey(M.subject); });
+    if (subjects.length > 1) issues.push('Mais de uma disciplina "' + M.subject + '" no EduPage.');
+    const subject = subjects.length === 1 ? subjects[0] : null;
+    let short = M.short;
+    if (!subject && (t.subjects || []).some(function (x) { return normalizeText(x.short) === normalizeText(short); })) short = M.short + '-Reun';
+    const lessons = subject ? (t.lessons || []).filter(function (l) { return l.subjectid === subject.id; }) : [];
+    if (lessons.length > 1) issues.push('A disciplina "' + M.subject + '" tem ' + lessons.length + ' aulas — deixe só uma.');
+    const lesson = lessons.length === 1 ? lessons[0] : null;
+    const cards = lesson ? (t.cards || []).filter(function (c) { return c.lessonid === lesson.id; }) : [];
+    if (lesson && cards.length !== 1) issues.push('A aula de "' + M.subject + '" tem ' + cards.length + ' cartões (esperado 1).');
+    const card = cards.length === 1 ? cards[0] : null;
+
+    // Teachers.
+    let wanted = [];
+    const notCounted = [];
+    if (M.source === 'form') {
+      if (!S.prefsCsv) issues.push('Carregue o CSV do formulário de preferências.');
+      else {
+        const latest = {};
+        S.prefsCsv.answers.forEach(function (a) {
+          const m = matchTeacher(a.name, a.email, teachers);
+          if (!m.teacher) { if (a.meeting) issues.push(a.name + ' (linha ' + a.line + '): marcou Sim, mas o professor ' + m.how + ' no EduPage.'); return; }
+          const prev = latest[m.teacher.id];
+          if (!prev || formTime(a.at) >= formTime(prev.at)) latest[m.teacher.id] = a;
+        });
+        wanted = Object.keys(latest).filter(function (id) { return latest[id].meeting; });
+        Object.keys(latest).forEach(function (id) { if (!latest[id].meeting) notCounted.push(shortOf[id]); });
+      }
+    } else {
+      const saved = loadMeetingPick(kind);
+      const known = {};
+      teachers.forEach(function (x) { known[x.id] = true; });
+      wanted = (saved || (lesson ? lesson.teacherids : []) || []).filter(function (id) { return id && known[id]; });
+      if (!wanted.length) issues.push('Marque os professores da gestão.');
+    }
+    wanted.sort(function (a, b) { return String(shortOf[a]).localeCompare(String(shortOf[b])); });
+    wanted.forEach(function (id) {
+      const tch = teachers.find(function (x) { return x.id === id; });
+      if (tch && timeoffBlocks(tch.timeoff, M.day, span.map(function (p) { return Number(p.period); }))) {
+        info.push(shortOf[id] + ': o tempo livre bloqueia ' + M.dayLabel + ' ' + spanLabel + ' — o cartão travado vai conflitar.');
+      }
+    });
+
+    // Diff.
+    const sameIds = function (a, b) { return (a || []).filter(Boolean).slice().sort().join(',') === (b || []).filter(Boolean).slice().sort().join(','); };
+    const poolWanted = room ? [[room.id]] : null;
+    const wantCard = room && startPeriod ? { period: startPeriod, days: dayMask(M.day), weeks: '1', classroomids: [room.id], locked: true } : null;
+    const changes = [];
+    if (!subject) changes.push('criar a disciplina "' + M.subject + '" (' + short + ')');
+    if (!lesson) changes.push('criar a aula (sem turma, ' + M.duration + ' períodos, ' + wanted.length + ' professores)');
+    const lessonPatch = {};
+    if (lesson) {
+      if (!sameIds(lesson.teacherids, wanted)) lessonPatch.teacherids = wanted;
+      if (lesson.durationperiods !== M.duration) lessonPatch.durationperiods = M.duration;
+      if (poolWanted && JSON.stringify(lesson.metaclassroomidss) !== JSON.stringify(poolWanted)) lessonPatch.metaclassroomidss = poolWanted;
+      if ((lesson.classids || []).filter(Boolean).length) info.push('A aula existente tem turma(s); não alterei.');
+    }
+    const added = wanted.filter(function (id) { return !lesson || (lesson.teacherids || []).indexOf(id) === -1; }).map(function (id) { return shortOf[id]; });
+    const removed = lesson ? (lesson.teacherids || []).filter(function (id) { return id && wanted.indexOf(id) === -1; }).map(function (id) { return shortOf[id] || id; }) : [];
+    if (lesson && lessonPatch.teacherids) changes.push('professores: +' + added.length + ' / −' + removed.length);
+    if (lessonPatch.durationperiods) changes.push('duração → ' + M.duration);
+    if (lessonPatch.metaclassroomidss) changes.push('sala → ' + (room && room.name));
+    const cardOk = !!(card && wantCard && card.period === wantCard.period && card.days === wantCard.days &&
+      JSON.stringify(card.classroomids) === JSON.stringify(wantCard.classroomids) && card.locked === true);
+    if (!lesson || !cardOk) changes.push('cartão em ' + M.dayLabel + ' ' + spanLabel + ', ' + (room ? room.name : '?') + ', travado');
+
+    return {
+      kind: kind, subject: subject, short: short, lesson: lesson, card: card, room: room, spanLabel: spanLabel,
+      wanted: wanted, wantedNames: wanted.map(function (id) { return shortOf[id]; }), added: added, removed: removed,
+      notCounted: notCounted, lessonPatch: lessonPatch, wantCard: wantCard, cardOk: cardOk,
+      teachers: teachers.map(function (x) { return { id: x.id, short: shortOf[x.id] }; }).sort(function (a, b) { return String(a.short).localeCompare(String(b.short)); }),
+      changes: changes, issues: issues, info: info,
+      blocked: issues.length > 0 || !wantCard || (lesson && !card)
+    };
+  }
+
+  /** Toggle a teacher in a manually picked meeting; saved per timetable, plan rebuilt locally. */
+  function toggleMeetingTeacher(kind, id, on) {
+    const p = S.meetingPlans[kind];
+    if (!p || !S.meetingData) return;
+    const ids = p.wanted.filter(function (x) { return x !== id; });
+    if (on) ids.push(id);
+    saveMeetingPick(kind, ids);
+    S.meetingPlans[kind] = buildMeetingPlan(kind, S.meetingData);
+    render();
+  }
+
+  /**
+   * Confirmed: create the subject (if missing) and the lesson (if missing) or update it, then
+   * place + lock its card; back up the before-state, verify by re-read, keep undo.
+   */
+  async function applyMeeting(kind) {
+    const M = MEETINGS[kind];
+    const p = S.meetingPlans[kind];
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Gravando "' + M.subject + '"…' };
+    render();
+    const backup = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName, meeting: kind,
+      createdSubject: null, createdLesson: null,
+      lesson: p.lesson ? JSON.parse(JSON.stringify(p.lesson)) : null, card: p.card ? JSON.parse(JSON.stringify(p.card)) : null };
+    S.meetingBackups[kind] = backup;
+    try {
+      let subjectId = p.subject && p.subject.id;
+      if (!subjectId) {
+        const j = await send({ op: 'add', data: { table: 'subjects', rows: [{ name: M.subject, short: p.short }] } });
+        subjectId = j.r && j.r.data && j.r.data[0];
+        if (!subjectId) throw new Error('o EduPage não devolveu o id da disciplina');
+        backup.createdSubject = subjectId;
+        await send({ op: 'update', data: { table: 'subjects', rows: [{ id: subjectId, constraints: { distributionlevel: SUBJECT_DISTRIBUTION } }] } });
+      }
+      let lessonId = p.lesson && p.lesson.id;
+      if (!lessonId) {
+        const j = await send({ op: 'add', data: { table: 'lessons', rows: [{ subjectid: subjectId, teacherids: p.wanted, classids: [], groupids: [],
+          count: 1, durationperiods: M.duration, metaclassroomidss: [[p.room.id]] }] } });
+        lessonId = j.r && j.r.data && j.r.data[0];
+        if (!lessonId) throw new Error('o EduPage não devolveu o id da aula');
+        backup.createdLesson = lessonId;
+      } else if (Object.keys(p.lessonPatch).length) {
+        await send({ op: 'update', data: { table: 'lessons', rows: [Object.assign({ id: lessonId }, p.lessonPatch)] } });
+      }
+      const cards = ((await fetchTables({ cards: ['id', 'lessonid'] })).cards || []).filter(function (c) { return c.lessonid === lessonId; });
+      if (cards.length !== 1) throw new Error('a aula ficou com ' + cards.length + ' cartões');
+      await send({ op: 'update', data: { table: 'cards', rows: [Object.assign({ id: cards[0].id }, p.wantCard)] } });
+      downloadJson('audit-meeting-' + kind + '-before-' + fileStamp() + '.json', backup);
+
+      const now = await fetchTables({ lessons: LESSON_FIELDS, cards: ['id', 'lessonid', 'period', 'days', 'weeks', 'classroomids', 'locked'] });
+      const l = (now.lessons || []).find(function (x) { return x.id === lessonId; });
+      const c = (now.cards || []).find(function (x) { return x.lessonid === lessonId; });
+      const sameIds = function (a, b) { return (a || []).filter(Boolean).slice().sort().join(',') === (b || []).filter(Boolean).slice().sort().join(','); };
+      const ok = !!l && !!c && l.subjectid === subjectId && sameIds(l.teacherids, p.wanted) && l.durationperiods === M.duration &&
+        JSON.stringify(l.metaclassroomidss) === JSON.stringify([[p.room.id]]) && c.period === p.wantCard.period &&
+        c.days === p.wantCard.days && JSON.stringify(c.classroomids) === JSON.stringify(p.wantCard.classroomids) && c.locked === true;
+      S.audit.push({ at: new Date().toISOString(), action: 'meeting-' + kind, ttgpid: S.ttgpid, doc: S.docName, subjectId: subjectId,
+        lessonId: lessonId, teachers: p.wantedNames, before: { lesson: backup.lesson, card: backup.card }, after: { lesson: l || null, card: c || null }, verifyOk: ok });
+      S.message = ok
+        ? { kind: 'ok', text: 'Pronto: "' + M.subject + '" com ' + p.wanted.length + ' professor(es), ' + M.dayLabel + ' ' + p.spanLabel + ', ' + p.room.name + ', travada. Conferida relendo do EduPage.' }
+        : { kind: 'error', text: 'Gravado, mas a conferência falhou. Use "Desfazer" ou me envie o relatório.' };
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. Use "Desfazer".' };
+    }
+    const msg = S.message;
+    await planMeetings();
+    S.message = msg;
+    render();
+  }
+
+  /** Confirmed: remove what was created, or restore the previous lesson and card. */
+  async function undoMeeting(kind) {
+    const b = S.meetingBackups[kind];
+    S.busy = true;
+    render();
+    try {
+      if (b.createdLesson) await send({ op: 'remove', data: { table: 'lessons', ids: [b.createdLesson] } });
+      else if (b.lesson) {
+        await send({ op: 'update', data: { table: 'lessons', rows: [{ id: b.lesson.id, teacherids: b.lesson.teacherids,
+          durationperiods: b.lesson.durationperiods, metaclassroomidss: b.lesson.metaclassroomidss }] } });
+        if (b.card) await send({ op: 'update', data: { table: 'cards', rows: [{ id: b.card.id, period: b.card.period, days: b.card.days,
+          weeks: b.card.weeks, classroomids: b.card.classroomids, locked: b.card.locked }] } });
+      }
+      if (b.createdSubject) {
+        const used = ((await fetchTables({ lessons: ['id', 'subjectid'] })).lessons || []).filter(function (l) { return l.subjectid === b.createdSubject; });
+        if (!used.length) await send({ op: 'remove', data: { table: 'subjects', ids: [b.createdSubject] } });
+      }
+      S.audit.push({ at: new Date().toISOString(), action: 'undo-meeting-' + kind, ttgpid: S.ttgpid, doc: S.docName, backup: b });
+      S.meetingBackups[kind] = null;
+      S.message = { kind: 'ok', text: 'Desfeito: "' + MEETINGS[kind].subject + '" como antes.' };
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message };
+    }
+    const msg = S.message;
+    await planMeetings();
+    S.message = msg;
+    render();
+  }
+
   // ---------------------------------------------------------------- files
 
   /** YYYYMMDD-HHMMSS for file names. */
@@ -2518,7 +2797,8 @@
     { id: 'rooms', label: 'Salas' },
     { id: 'subjectRooms', label: 'Salas × Disc.' },
     { id: 'prefs', label: 'Preferências' },
-    { id: 'lessons', label: 'Aulas' }
+    { id: 'lessons', label: 'Aulas' },
+    { id: 'meetings', label: 'Reuniões' }
   ];
 
   /** Panel stylesheet. One accent (blue) for actions, amber only for writes, muted everything else. */
@@ -2600,7 +2880,8 @@
     '.rrow{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid #161b26}',
     '.rlabel{font-size:12px}.rlabel small{display:block;color:#6b7280}',
     'select{width:100%;background:#0b0d12;color:#e5e7eb;border:1px solid #374151;border-radius:7px;padding:5px;font:inherit;font-size:12px}',
-    'select.sugg{border-color:#1d4ed8}'
+    'select.sugg{border-color:#1d4ed8}',
+    '.picks{display:grid;grid-template-columns:repeat(3,1fr);gap:2px 8px}.pick{font-size:12px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}'
   ].join('');
 
   /** Build the floating panel once; tab contents are re-rendered by render(). */
@@ -2680,6 +2961,20 @@
       try { localStorage.setItem('edu-tools-tab', S.tab); } catch (e) { /* ignore */ }
       return render();
     }
+    if (action.indexOf('meeting:') === 0) {
+      const kind = action.slice(8);
+      const cap = kind.charAt(0).toUpperCase() + kind.slice(1);
+      return ask('meeting' + cap, 'Gravar "' + MEETINGS[kind].subject + '" em "' + S.docName + '": ' + S.meetingPlans[kind].changes.join('; ') + '?');
+    }
+    if (action.indexOf('undoMeeting:') === 0) {
+      const kind = action.slice(12);
+      const cap = kind.charAt(0).toUpperCase() + kind.slice(1);
+      return ask('undoMeeting' + cap, 'Desfazer a última gravação de "' + MEETINGS[kind].subject + '"?');
+    }
+    if (action.indexOf('mteach:') === 0) {
+      const parts = action.split(':');
+      return toggleMeetingTeacher(parts[1], parts.slice(2).join(':'), !!btn.checked);
+    }
     if (action.indexOf('pick:') === 0) {
       const input = UI.shadow.getElementById(action.slice(5));
       if (input) input.click();
@@ -2712,6 +3007,8 @@
           applyPrefs: applyPreferences, undoPrefs: undoPreferences,
           createLessons: applyCreateLessons, undoLessons: undoCreateLessons,
           lessonRooms: applyLessonRooms, undoLessonRooms: undoLessonRooms,
+          meetingDocente: function () { return applyMeeting('docente'); }, meetingEnsino: function () { return applyMeeting('ensino'); },
+          undoMeetingDocente: function () { return undoMeeting('docente'); }, undoMeetingEnsino: function () { return undoMeeting('ensino'); }
         }[pending && pending.kind];
         return run ? run() : render();
       }
@@ -2780,6 +3077,9 @@
           S.docName + '"? A sala da disciplina continua no 1º espaço; um backup é baixado antes.');
       case 'undoLessonRooms':
         return ask('undoLessonRooms', 'Restaurar as salas de antes em ' + S.lessonRoomsBackup.lessons.length + ' aula(s)?');
+      case 'planMeeting':
+        S.message = null;
+        return planMeetings();
       case 'openLessonResolver':
         return openLessonResolver();
       case 'lessonResolverApply':
@@ -2942,6 +3242,7 @@
       const n = S.prefPlan.toUpdate.length + S.prefPlan.timeoffToUpdate.length;
       return [n || '✓', n ? 'warn' : 'ok'];
     }
+    if (id === 'meetings' && Object.keys(S.meetingPlans).length) { const n = Object.keys(S.meetingPlans).filter(function (k) { return S.meetingPlans[k] && S.meetingPlans[k].changes.length; }).length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreate.length + S.lessonPlan.toUpdateRooms.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
       const p = S.subjectRoomPlan;
@@ -2970,7 +3271,7 @@
     });
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons })[S.tab]();
+    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings })[S.tab]();
     renderFooter();
   }
 
@@ -3300,6 +3601,72 @@
       S.createdLessons ? ['Desfazer criação', 'undoLessons', 'danger', locked()] : null,
       S.lessonRoomsBackup ? ['Desfazer salas simultâneas', 'undoLessonRooms', 'danger', locked()] : null
     ]));
+  }
+
+  /** Tab "Reuniões": the two weekly meetings (subject + one locked lesson each). */
+  function renderMeetings() {
+    add(UI.body, el('p', 'lede', 'Cada reunião: disciplina sem turma + 1 aula com o cartão travado no horário fixo. ' +
+      'Docente: quem marcou Sim no formulário (F/K/P). Ensino: os professores da gestão, marcados aqui.'));
+    const P = S.prefsCsv;
+    add(UI.body, picker('filePrefs', 'Escolher CSV do formulário…', P ? ['Formulário · ' + P.answers.length + ' respostas'] : []));
+    if (!Object.keys(S.meetingPlans).length) {
+      add(UI.body, el('div', 'empty', S.busy ? 'Comparando com o EduPage…' : 'O formulário só é necessário para a Reunião Docente.'),
+        button('Comparar com o EduPage', 'planMeeting', 'secondary', locked()));
+      return;
+    }
+    Object.keys(MEETINGS).forEach(function (kind) {
+      const M = MEETINGS[kind];
+      const p = S.meetingPlans[kind];
+      if (!p) return;
+      add(UI.body, el('div', 'lbl', M.subject + ' · ' + M.dayLabel + ' ' + p.spanLabel + ' · ' + (p.room ? p.room.name : (M.room.short || M.room.name))));
+      add(UI.body, kpis([
+        [p.wanted.length, 'professores'],
+        [p.lesson ? '+' + p.added.length + ' −' + p.removed.length : 'nova', p.lesson ? 'mudança' : 'aula', p.changes.length ? 'warn' : 'ok'],
+        [p.issues.length, 'inconsistências', p.issues.length ? 'warn' : 'ok']
+      ]));
+      if (p.issues.length) {
+        const c = el('div', 'callout');
+        c.appendChild(el('span', null, p.issues.join(' · ')));
+        add(UI.body, c);
+      }
+      if (M.source === 'manual') {
+        const keepOpen = !p.wanted.length || S.meetingPickOpen === kind;
+        const d = fold('Professores da gestão (' + p.wanted.length + ' marcados) — total', p.teachers.length, function (c) {
+          const box = el('div', 'picks');
+          p.teachers.forEach(function (x) {
+            const lab = el('label', 'pick');
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = p.wanted.indexOf(x.id) !== -1;
+            cb.disabled = locked();
+            cb.setAttribute('data-action', 'mteach:' + kind + ':' + x.id);
+            lab.appendChild(cb);
+            lab.appendChild(document.createTextNode(' ' + x.short));
+            box.appendChild(lab);
+          });
+          c.appendChild(box);
+        }, keepOpen);
+        if (d) d.addEventListener('toggle', function () { S.meetingPickOpen = d.open ? kind : null; });
+        add(UI.body, d);
+      }
+      add(UI.body,
+        fold('O que vai ser gravado', p.changes.length, function (c) { c.appendChild(list(p.changes)); }),
+        M.source === 'form' ? fold('Professores na reunião', p.wanted.length + p.removed.length, function (c) {
+          c.appendChild(table(['Professor', ''], p.wantedNames.map(function (n) {
+            const isNew = p.added.indexOf(n) !== -1;
+            return { cls: isNew ? null : 'mute', cells: [{ text: n, cls: 'k' }, { node: el('span', 'tag' + (isNew ? ' new' : ''), isNew ? 'entra' : 'já está') }] };
+          }).concat(p.removed.map(function (n) { return { cells: [{ text: n, cls: 'k' }, { node: el('span', 'tag', 'sai') }] }; })), ['70%', '30%']));
+        }) : null,
+        warningsFold([
+          ['Avisos', p.info],
+          ['Responderam Não (ou não há a pergunta na regra deles)', p.notCounted]
+        ]));
+      add(UI.body, p.changes.length
+        ? button('Gravar ' + M.subject, 'meeting:' + kind, 'primary', locked() || p.blocked)
+        : el('div', 'done', '✓ ' + M.subject + ' já está como planejado'));
+      add(UI.body, S.meetingBackups[kind] ? links([['Desfazer ' + M.subject, 'undoMeeting:' + kind, 'danger', locked()]]) : null);
+    });
+    add(UI.body, links([['Comparar de novo', 'planMeeting', null, locked()]]));
   }
 
   // ---------------------------------------------------------------- lesson decisions modal
