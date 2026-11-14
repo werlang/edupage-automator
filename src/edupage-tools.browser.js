@@ -1177,6 +1177,7 @@
       Object.keys(S.roomsCsv.aggregations).forEach(function (k) { aggs[normalizeText(k)] = S.roomsCsv.aggregations[k]; });
 
       const issues = [];
+      const info = [];
       const byId = {};
       // Resolve one CSV cell into classroom ids; `missing` collects what could not be resolved.
       const resolve = function (cell, missing) {
@@ -1203,10 +1204,12 @@
       };
 
       const matched = {};
+      const csvByKey = {};   // matchKey("<Curso><Ano> - <Disciplina>") -> CSV row (for joint subjects)
       S.subjectRoomsCsv.rows.forEach(function (r) {
         const prefix = String(r['Curso'] || '').toUpperCase() + String(r['Sem / Ano'] || '');
         const name = prefix + ' - ' + r['Disciplina'];
         const label = name + ' (linha ' + r.__line + ')';
+        if (!csvByKey[matchKey(name)]) csvByKey[matchKey(name)] = { row: r, label: label };
         const manual = S.manualMap.subjects[matchKey(name)];
         if (manual === SKIP) { issues.push(label + ': ignorada pelo operador'); return; }
         const subject = manual ? subIndex.get(manual) : subIndex.get(name);
@@ -1237,6 +1240,39 @@
           id: subject.id, name: subject.name, before: subject.metaclassroomids || [], after: next,
           optimal: optimal.length, normal: normal.length,
           same: JSON.stringify(subject.metaclassroomids || []) === JSON.stringify(next)
+        };
+      });
+      // Joint subjects ("MCT4/INF4 - Geografia II") have no row of their own: their rooms come
+      // from the rows of each course part ("MCT4 - …", "INF4 - …"), merged — Optimal = union of
+      // the parts' Optimal, Normal = union of the parts' Normal minus Optimal. Fail closed.
+      subjects.forEach(function (s) {
+        if (matched[s.id]) return;
+        const m = String(s.name).match(/^([A-Z]+\d+(?:\/[A-Z]+\d+)+) - (.+)$/);
+        if (!m) return;
+        const parts = m[1].split('/');
+        const found = parts.map(function (p) { return csvByKey[matchKey(p + ' - ' + m[2])] || null; });
+        const rows = found.filter(Boolean);
+        if (!rows.length) return;   // no part row -> common rooms below
+        matched[s.id] = true;
+        const label = s.name + ' (conjunta: ' + rows.map(function (x) { return x.label; }).join(' + ') + ')';
+        if (rows.length < parts.length) {
+          info.push(label + ': só ' + rows.length + ' de ' + parts.length + ' cursos têm linha no CSV — usei a(s) que existe(m)');
+        }
+        const missing = [];
+        const optimal = [];
+        const normalAll = [];
+        rows.forEach(function (x) {
+          resolve(x.row['Salas Preferenciais'], missing).forEach(function (id) { if (optimal.indexOf(id) === -1) optimal.push(id); });
+          resolve(x.row['Salas Viáveis'], missing).forEach(function (id) { if (normalAll.indexOf(id) === -1) normalAll.push(id); });
+        });
+        if (missing.length) { issues.push(label + ': não alterada — sala ' + missing.join(', sala ')); return; }
+        if (!optimal.length && !normalAll.length) { issues.push(label + ': sem salas no CSV (não alterada)'); return; }
+        const normal = normalAll.filter(function (id) { return optimal.indexOf(id) === -1; });
+        const next = optimal.concat(normal.length ? [NORMAL_MARKER].concat(normal) : []);
+        byId[s.id] = {
+          id: s.id, name: s.name, before: s.metaclassroomids || [], after: next,
+          optimal: optimal.length, normal: normal.length, isJoint: true,
+          same: JSON.stringify(s.metaclassroomids || []) === JSON.stringify(next)
         };
       });
       // Subjects that no CSV row matched get the common rooms as Optimal.
@@ -1272,6 +1308,7 @@
         classrooms: classrooms.map(function (x) { return { id: x.id, name: x.name, short: x.short }; }),
         toUpdate: items.filter(function (i) { return !i.same; }),
         issues: issues,
+        info: info,
         roomShort: roomShort
       };
       S.message = null;
@@ -2005,10 +2042,11 @@
       fold('Plano', p.items.length, function (c) {
         c.appendChild(table(['Disciplina', 'Salas (Ótima · Normal)', ''], p.items.map(function (it) {
           return { cls: it.same ? 'mute' : null, cells: [it.name, show(it.after),
-            { node: el('span', 'tag' + (it.same ? '' : ' new'), it.same ? 'igual' : (it.isDefault ? 'comuns' : 'nova')) }] };
+            { node: el('span', 'tag' + (it.same ? '' : ' new'), it.same ? 'igual' : (it.isDefault ? 'comuns' : (it.isJoint ? 'conjunta' : 'nova'))) }] };
         }), ['40%', '46%', '14%']));
       }),
-      fold('Inconsistências', p.issues.length, function (c) { c.appendChild(list(p.issues)); }));
+      fold('Inconsistências', p.issues.length, function (c) { c.appendChild(list(p.issues)); }),
+      fold('Avisos', (p.info || []).length, function (c) { c.appendChild(list(p.info)); }));
     add(UI.body, p.toUpdate.length
       ? button('Gravar salas de ' + p.toUpdate.length + ' disciplina(s)', 'assignRooms', 'primary', locked())
       : el('div', 'done', '✓ Salas já estão como no CSV'));
