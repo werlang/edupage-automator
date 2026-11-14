@@ -45,7 +45,8 @@
  *    = decided in the "Decidir…" modal: co-teaching, G1/G2 split or separate), classids/groupids of the turma (joint subject → both classes), rooms
  *    `[["*subject"]]`, plus a 2nd slot from the "(Simultânea)" columns of the subject-rooms CSV
  *    (also added to existing lessons via "Gravar sala simultânea"). The server creates the unplaced cards.
- * 8. Reuniões: "Reunião Docente" (quarta T5–T6, Auditório; teachers = Sim in form F/K/P) and
+ * 8. Reuniões: "Reunião Docente" (quarta T5–T6, Auditório; teachers = todos, menos quem
+ *    respondeu Não no formulário F/K/P) and
  *    "Reunião de Ensino" (terça M5–M6, S05; teachers ticked in the panel, saved per timetable):
  *    subject without class + one lesson whose card is placed and locked. Backup + verify + undo. Unresolved rows are pendências;
  *    audit file + verify (fields + card count) + undo (remove lessons).
@@ -1763,6 +1764,7 @@
         // "Reunião docente (quarta 16h45) conta como dia presencial?" — F (Regra 1), K (Regra 2),
         // P (Regra 3); Capacitação has no such question.
         meeting: normalizeText(rule === 'r1' ? cell('F') : rule === 'r2' ? cell('K') : rule === 'r3' ? cell('P') : '') === 'sim',
+        meetingNo: normalizeText(rule === 'r1' ? cell('F') : rule === 'r2' ? cell('K') : rule === 'r3' ? cell('P') : '') === 'nao',
         shifts: { manha: parseWeekdays(cell('M')), tarde: parseWeekdays(cell('N')), noite: parseWeekdays(cell('O')) }
       };
     }).filter(function (a) { return a.name; });
@@ -2504,7 +2506,8 @@
   /**
    * Weekly meetings: each is one subject without class and one lesson whose single card is
    * placed and locked at a fixed time and room.
-   *  - docente: teachers = everyone who answered "Sim" (reunião conta como dia presencial, F/K/P).
+   *  - docente: teachers = every teacher, minus those who answered "Não" (F/K/P); no answer,
+   *    blank or a rule without the question (Capacitação) keeps the meeting.
    *  - ensino: teachers = the management team, ticked by the operator in the panel (saved per
    *    timetable; defaults to the teachers already in the lesson).
    */
@@ -2617,12 +2620,15 @@
         const latest = {};
         S.prefsCsv.answers.forEach(function (a) {
           const m = matchTeacher(a.name, a.email, teachers);
-          if (!m.teacher) { if (a.meeting) issues.push(a.name + ' (linha ' + a.line + '): marcou Sim, mas o professor ' + m.how + ' no EduPage.'); return; }
+          if (!m.teacher) { if (a.meetingNo) issues.push(a.name + ' (linha ' + a.line + '): respondeu Não, mas o professor ' + m.how + ' no EduPage — não dá para tirá-lo.'); return; }
           const prev = latest[m.teacher.id];
           if (!prev || formTime(a.at) >= formTime(prev.at)) latest[m.teacher.id] = a;
         });
-        wanted = Object.keys(latest).filter(function (id) { return latest[id].meeting; });
-        Object.keys(latest).forEach(function (id) { if (!latest[id].meeting) notCounted.push(shortOf[id]); });
+        // Default: every teacher has the meeting; only an explicit "Não" removes it.
+        teachers.forEach(function (x) {
+          if (latest[x.id] && latest[x.id].meetingNo) notCounted.push(shortOf[x.id]);
+          else wanted.push(x.id);
+        });
       }
     } else {
       const saved = loadMeetingPick(kind);
@@ -3619,7 +3625,7 @@
   /** Tab "Reuniões": the two weekly meetings (subject + one locked lesson each). */
   function renderMeetings() {
     add(UI.body, el('p', 'lede', 'Cada reunião: disciplina sem turma + 1 aula com o cartão travado no horário fixo. ' +
-      'Docente: quem marcou Sim no formulário (F/K/P). Ensino: os professores da gestão, marcados aqui.'));
+      'Docente: todos os professores, menos quem respondeu Não no formulário (F/K/P). Ensino: os professores da gestão, marcados aqui.'));
     const P = S.prefsCsv;
     add(UI.body, picker('filePrefs', 'Escolher CSV do formulário…', P ? ['Formulário · ' + P.answers.length + ' respostas'] : []));
     if (!Object.keys(S.meetingPlans).length) {
@@ -3672,7 +3678,7 @@
         }) : null,
         warningsFold([
           ['Avisos', p.info],
-          ['Responderam Não (ou não há a pergunta na regra deles)', p.notCounted]
+          [kind === 'docente' ? 'Fora da reunião: responderam Não' : 'Fora', p.notCounted]
         ]));
       add(UI.body, p.changes.length
         ? button('Gravar ' + M.subject, 'meeting:' + kind, 'primary', locked() || p.blocked)
