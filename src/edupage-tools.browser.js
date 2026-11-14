@@ -42,7 +42,11 @@
  * 7. Aulas: rows offered in the document's semester ("… 2027-1" → P/Q) → `add lessons`, one per
  *    subject × group: count 1, durationperiods = total − EAD, the semester's teacher(s) (several rows
  *    = decided in the "Decidir…" modal: co-teaching, G1/G2 split or separate), classids/groupids of the turma (joint subject → both classes), rooms
- *    `[["*subject"]]`. The server creates the unplaced cards. Unresolved rows are pendências;
+ *    `[["*subject"]]`, plus a 2nd slot from the "(Simultânea)" columns of the subject-rooms CSV
+ *    (also added to existing lessons via "Gravar sala simultânea"). The server creates the unplaced cards.
+ * 8. Reuniões: "Reunião Docente" (quarta T5–T6, Auditório; teachers = Sim in form F/K/P) and
+ *    "Reunião de Ensino" (terça M5–M6, S05; teachers ticked in the panel, saved per timetable):
+ *    subject without class + one lesson whose card is placed and locked. Backup + verify + undo. Unresolved rows are pendências;
  *    audit file + verify (fields + card count) + undo (remove lessons).
  *
  * Safety (AGENTS.md §2)
