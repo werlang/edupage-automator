@@ -15,6 +15,8 @@
  *   node tools/cdp/cdp.mjs --expr '1' --shot /tmp/panel.png --clip panel
  *
  * Options
+ *   --status               show persistent connection status (does not connect to Chrome)
+ *   --stop                 close the persistent connection and release consent
  *   --list                 list open pages and exit
  *   --tab <regex>          page to use (default: online\.php — the EduPage timetable editor)
  *   --pre <file>           evaluate this script first (repeatable, in order). Use it to inject
@@ -28,14 +30,15 @@
  *   --clip panel|x,y,w,h   crop the screenshot (panel = the tools panel's bounding box)
  *   --timeout <ms>         whole-run limit (default 60000)
  *
+ * Commands reuse a background connection: approve Chrome once until --stop, disconnect, or restart.
  * Endpoint discovery: $CDP_WS, else http://127.0.0.1:$CDP_PORT/json/version (Chrome started with
  * --remote-debugging-port), else the DevToolsActivePort file of the default Chrome profile.
  *
  * Exit codes: 0 ok · 1 page threw / API error · 2 cannot connect (see the printed hint).
  */
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { openConnection, readMessages } from './connection.mjs';
 
 const args = process.argv.slice(2);
 if (args.includes('--help') || !args.length) {
@@ -47,7 +50,9 @@ const opt = { pre: [], attach: [], tab: 'online\\.php', wait: 0, timeout: 60000 
 for (let i = 0; i < args.length; i += 1) {
   const a = args[i];
   const next = () => args[++i];
-  if (a === '--list') opt.list = true;
+  if (a === '--status') opt.status = true;
+  else if (a === '--stop') opt.stop = true;
+  else if (a === '--list') opt.list = true;
   else if (a === '--tab') opt.tab = next();
   else if (a === '--pre') opt.pre.push(next());
   else if (a === '--attach') opt.attach.push(next());
@@ -71,58 +76,39 @@ const HINT = [
 
 const killer = setTimeout(() => { console.error('TIMEOUT after ' + opt.timeout + ' ms\n' + HINT); process.exit(2); }, opt.timeout);
 
-/** Find the browser WebSocket endpoint. */
-async function endpoint() {
-  if (process.env.CDP_WS) return process.env.CDP_WS;
-  const port = process.env.CDP_PORT || '9222';
-  try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) });
-    if (r.ok) { const j = await r.json(); if (j.webSocketDebuggerUrl) return j.webSocketDebuggerUrl; }
-  } catch { /* fall through */ }
-  const home = os.homedir();
-  const candidates = [
-    path.join(home, 'Library/Application Support/Google/Chrome/DevToolsActivePort'),
-    path.join(home, '.config/google-chrome/DevToolsActivePort'),
-    path.join(home, '.config/chromium/DevToolsActivePort'),
-    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/User Data/DevToolsActivePort')
-  ];
-  const denied = [];
-  for (const f of candidates) {
-    try {
-      const [p, wsPath] = fs.readFileSync(f, 'utf8').split('\n');
-      if (p && wsPath) return `ws://127.0.0.1:${p.trim()}${wsPath.trim()}`;
-    } catch (e) { if (e.code === 'EPERM' || e.code === 'EACCES') denied.push(f); }
-  }
-  if (denied.length) {
-    throw new Error('Permission denied reading ' + denied[0] + ' (agent sandbox).\n' +
-      'Read it outside the sandbox (or ask the operator to run: cat "' + denied[0] + '") and export\n' +
-      '  CDP_WS=ws://127.0.0.1:<line 1><line 2>');
-  }
-  throw new Error('no CDP endpoint found\n' + HINT);
-}
-
-if (typeof WebSocket === 'undefined') { console.error('Node >= 22 is required (global WebSocket).'); process.exit(2); }
-
-let ws;
+let connection;
 try {
-  ws = new WebSocket(await endpoint());
-  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = () => reject(new Error('WebSocket error\n' + HINT)); });
-} catch (e) { console.error(e.message); process.exit(2); }
+  connection = await openConnection({ start: !opt.status && !opt.stop });
+} catch (error) { console.error(error.message); process.exit(2); }
+if (!connection) {
+  console.log(JSON.stringify({ running: false, connected: false }));
+  process.exit(0);
+}
 
 let seq = 0;
 const pending = new Map();
-ws.onmessage = (m) => {
-  const d = JSON.parse(m.data);
-  if (d.id && pending.has(d.id)) {
-    const { resolve, reject } = pending.get(d.id);
-    pending.delete(d.id);
-    d.error ? reject(new Error(JSON.stringify(d.error))) : resolve(d.result);
-  }
-};
+/** Report transport loss promptly; never reconnect/replay a possibly executed page mutation. */
+function fail(message) { console.error(message + '\n' + HINT); process.exit(2); }
+connection.on('error', (error) => fail(error.message));
+connection.on('close', () => fail('CDP relay disconnected. Command outcome may be unknown.'));
+readMessages(connection, (response) => {
+  if (opt.stop && response.fatal) { console.log('CDP connection stopped.'); process.exit(0); }
+  if (response.fatal) { fail(response.fatal); return; }
+  if (opt.status) { console.log(JSON.stringify(response)); process.exit(0); }
+  if (!pending.has(response.id)) return;
+  const { resolve, reject } = pending.get(response.id);
+  pending.delete(response.id);
+  response.error ? reject(new Error(JSON.stringify(response.error))) : resolve(response.result);
+});
+if (opt.status || opt.stop) {
+  connection.write(JSON.stringify({ control: opt.stop ? 'stop' : 'status' }) + '\n');
+  await new Promise(() => {});
+}
+/** Send once via the relay; IDs and target sessions remain private to this command. */
 const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
   const id = ++seq;
   pending.set(id, { resolve, reject });
-  ws.send(JSON.stringify({ id, method, params, sessionId }));
+  connection.write(JSON.stringify({ id, method, params, sessionId }) + '\n');
 });
 
 const { targetInfos } = await send('Target.getTargets');
