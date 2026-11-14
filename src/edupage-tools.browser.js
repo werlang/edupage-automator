@@ -41,7 +41,7 @@
  *    rooms as Optimal. Reports every mismatch; backup + verify + undo.
  * 7. Aulas: rows offered in the document's semester ("… 2027-1" → P/Q) → `add lessons`, one per
  *    subject × group: count 1, durationperiods = total − EAD, the semester's teacher(s) (several rows
- *    = co-teaching), classids/groupids of the turma (joint subject → both classes), rooms
+ *    = decided in the "Decidir…" modal: co-teaching, G1/G2 split or separate), classids/groupids of the turma (joint subject → both classes), rooms
  *    `[["*subject"]]`. The server creates the unplaced cards. Unresolved rows are pendências;
  *    audit file + verify (fields + card count) + undo (remove lessons).
  *
@@ -106,7 +106,7 @@
     prefsCsv: null,
     prefPlan: null,
     prefBackup: null,
-    manualMap: { subjects: {}, rooms: {} },
+    manualMap: { subjects: {}, rooms: {}, lessons: {} },
     resolverOpen: false,
     lessonPlan: null,
     createdLessons: null
@@ -1264,9 +1264,9 @@
     try {
       const raw = localStorage.getItem(manualMapKey());
       const m = raw ? JSON.parse(raw) : null;
-      if (m && m.subjects && m.rooms) return m;
+      if (m && m.subjects && m.rooms) { m.lessons = m.lessons || {}; return m; }
     } catch (e) { /* ignore */ }
-    return { subjects: {}, rooms: {} };
+    return { subjects: {}, rooms: {}, lessons: {} };
   }
 
   /** Persist manual matches for this document (never throws). */
@@ -1998,11 +1998,18 @@
     const exact = classes.filter(function (c) { return normalizeText(c.short).replace(/\s+/g, '') === t || normalizeText(c.name).replace(/\s+/g, '') === t; });
     if (exact.length === 1) return { cls: exact[0] };
     if (exact.length > 1) return { cls: null, why: 'mais de uma turma "' + turma + '"' };
-    if (!/\d$/.test(t)) return { cls: null, why: 'turma "' + turma + '" sem ano não existe no EduPage' };
-    const re = new RegExp('^' + t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[a-z]+$');
-    const loose = classes.filter(function (c) { return re.test(normalizeText(c.short).replace(/\s+/g, '')); });
+    const esc = function (x) { return x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); };
+    const short = function (c) { return normalizeText(c.short).replace(/\s+/g, ''); };
+    const course = (t.match(/^([a-z]+)-/) || [])[1];
+    if (!/\d$/.test(t.replace(/[a-z]+$/, '')) || /^[a-z]+--/.test(t)) {
+      // No year ("TSI--AN"): the operator picks one of the course's classes.
+      const ofCourse = course ? classes.filter(function (c) { return new RegExp('^' + esc(course) + '-\\d').test(short(c)); }) : [];
+      return { cls: null, candidates: ofCourse, why: 'turma "' + turma + '" sem ano' + (ofCourse.length ? '' : ' e sem turmas do curso no EduPage') };
+    }
+    const re = new RegExp('^' + esc(t) + '[a-z]+$');
+    const loose = classes.filter(function (c) { return re.test(short(c)); });
     if (loose.length === 1) return { cls: loose[0], approx: true };
-    return { cls: null, why: loose.length ? 'turma "' + turma + '" ambígua (' + loose.map(function (c) { return c.short; }).join(', ') + ')'
+    return { cls: null, candidates: loose, why: loose.length ? 'turma "' + turma + '" ambígua (' + loose.map(function (c) { return c.short; }).join(', ') + ')'
       : 'turma "' + turma + '" não existe no EduPage' };
   }
 
@@ -2018,6 +2025,27 @@
     const hit = own.filter(function (g) { return normalizeText(g.name) === want; });
     return hit.length === 1 ? { group: hit[0] } : { group: null, why: 'grupo "' + grupo + '" não existe em ' + cls.short };
   }
+
+  /** "ECA-1AN" or "ECA-1AN/G1" label of a class group. */
+  function groupLabel(cls, group) {
+    return cls.short + (group.entireclass ? '' : '/' + String(group.name).replace(/^Grupo\s*/i, 'G'));
+  }
+
+  /** The class's "Grupo N" groups, in number order (the division used for G1/G2 splits). */
+  function divisionGroups(cls, groups) {
+    return groups.filter(function (g) { return g.classid === cls.id && /^grupo\s*\d+$/i.test(String(g.name).trim()); })
+      .sort(function (a, b) { return Number(a.name.replace(/\D/g, '')) - Number(b.name.replace(/\D/g, '')); });
+  }
+
+  /** Manual turma choice: one lesson in every candidate class. */
+  const ALL_CLASSES = '__all';
+
+  /** Labels of the decisions for repeated rows. */
+  const LESSON_CHOICES = {
+    co: 'Uma aula com todos os professores',
+    groups: 'Dividir em grupos (1ª linha = G1, 2ª = G2…)',
+    separate: 'Aulas separadas, turma inteira'
+  };
 
   /**
    * Plan the lessons of the loaded distribution for the open document's semester.
@@ -2048,9 +2076,10 @@
       const subjectById = {};
       subjects.forEach(function (s) { subjectById[s.id] = s; });
       const teacherCache = {};
-      const issues = [], info = [], noTeacher = [], coTeaching = [];
-      const byKey = {}, order = [];
+      const issues = [], info = [], noTeacher = [];
+      const recsByKey = {}, keyOrder = [], order = [], turmaCases = [], seenTurmaCase = {};
       let offered = 0, otherSem = 0;
+      ensureManualMap();
 
       S.csv.disciplinas.forEach(function (d) {
         if (!offeredIn(d, sem)) { otherSem += 1; return; }
@@ -2065,11 +2094,6 @@
           issues.push(where + ': disciplina "' + subjectName + '" ' + (subjectByKey.count(subjectName) ? 'aparece mais de uma vez' : 'não existe') + ' no EduPage (aba Disciplinas).');
           return;
         }
-        const fc = findClass(d.turma, classes);
-        if (!fc.cls) { issues.push(where + ': ' + fc.why + '.'); return; }
-        if (fc.approx) info.push(where + ': turma "' + d.turma + '" → ' + fc.cls.short + '.');
-        const fg = findGroup(fc.cls, d.grupo, groups);
-        if (!fg.group) { issues.push(where + ': ' + fg.why + '.'); return; }
         const total = d.totalPeriodosSemanais;
         const duration = total === null || total === undefined ? null : total - (d.duracaoEad || 0);
         if (duration === null || !Number.isInteger(duration) || duration < 1) {
@@ -2089,32 +2113,91 @@
           if (!m.teacher) { issues.push(where + ': professor "' + tName + '" ' + m.how + ' no EduPage.'); return; }
           teacher = m.teacher;
         }
-        // One lesson per subject + groups; a joint class adds its other course's group here.
-        const lessonKey = subject.id + '|' + (tc && tc.prefixo ? 'joint' : fg.group.id);
-        let it = byKey[lessonKey];
-        if (!it) {
-          it = byKey[lessonKey] = { key: lessonKey, subjectId: subject.id, subjectName: subject.name, subjectShort: subject.short,
-            classIds: [], classShorts: [], groupIds: [], groupLabels: [], teacherIds: [], teacherNames: [],
-            duration: duration, count: 1, joint: !!(tc && tc.prefixo), sources: [] };
-          order.push(it);
-        } else if (!it.joint) {
-          it.coTeaching = true;
+        // Class: exact, the only one without the shift, or the operator's choice (Decidir…).
+        const fc = findClass(d.turma, classes);
+        let targets = [];
+        if (fc.cls) {
+          targets = [fc.cls];
+          if (fc.approx) info.push(where + ': turma "' + d.turma + '" → ' + fc.cls.short + '.');
+        } else if (fc.candidates && fc.candidates.length) {
+          const base = 'turma|' + matchKey(d.disciplina) + '|' + normalizeText(d.turma) + '|' + normalizeText(d.grupo || '');
+          seenTurmaCase[base] = (seenTurmaCase[base] || 0) + 1;
+          const caseKey = base + '|' + seenTurmaCase[base];
+          const saved = S.manualMap.lessons[caseKey];
+          const pick = fc.candidates.filter(function (c) { return normalizeText(c.short) === normalizeText(saved); });
+          const valid = saved === SKIP || saved === ALL_CLASSES || pick.length === 1;
+          turmaCases.push({ caseKey: caseKey, where: where, why: fc.why, teacher: teacher ? teacher.short : 'sem professor',
+            candidates: fc.candidates.map(function (c) { return c.short; }), choice: valid ? saved : '', decided: valid });
+          if (!valid) return;   // fail closed until the operator picks a class
+          if (saved === SKIP) { info.push(where + ': ignorada por decisão manual.'); return; }
+          targets = saved === ALL_CLASSES ? fc.candidates : pick;
+        } else {
+          issues.push(where + ': ' + fc.why + '.');
+          return;
         }
-        if (it.duration !== duration) issues.push(it.subjectName + ': duração diferente entre as turmas da conjunta (' + it.duration + ' × ' + duration + '); usada ' + it.duration + '.');
-        if (it.classIds.indexOf(fc.cls.id) === -1) { it.classIds.push(fc.cls.id); it.classShorts.push(fc.cls.short); }
-        if (it.groupIds.indexOf(fg.group.id) === -1) { it.groupIds.push(fg.group.id); it.groupLabels.push(fc.cls.short + (fg.group.entireclass ? '' : '/' + fg.group.name.replace(/^Grupo\s*/i, 'G'))); }
-        if (teacher && it.teacherIds.indexOf(teacher.id) === -1) { it.teacherIds.push(teacher.id); it.teacherNames.push(teacher.short); }
-        else if (it.sources.length && !it.joint && (!teacher || it.teacherIds.indexOf(teacher.id) !== -1)) {
-          info.push(where + ': linha duplicada (mesmo professor) — criada uma aula só; confira se não são duas.');
+        const joint = !!(tc && tc.prefixo);
+        targets.forEach(function (cls) {
+          const fg = findGroup(cls, d.grupo, groups);
+          if (!fg.group) { issues.push(where + ': ' + fg.why + '.'); return; }
+          // Resolved row; rows are grouped per lesson key below.
+          const lessonKey = subject.id + '|' + (joint ? 'joint' : fg.group.id);
+          if (!recsByKey[lessonKey]) { recsByKey[lessonKey] = []; keyOrder.push(lessonKey); }
+          recsByKey[lessonKey].push({ where: where, subject: subject, cls: cls, group: fg.group,
+            groupLabel: groupLabel(cls, fg.group), duration: duration, teacher: teacher, joint: joint });
+        });
+      });
+
+      /** One lesson item from rows that share it (joint parts, or a co-teaching decision). */
+      const merge = function (recs, extra) {
+        const r0 = recs[0];
+        const it = Object.assign({ key: r0.subject.id + '|' + recs.map(function (r) { return r.group.id; }).join(','),
+          subjectId: r0.subject.id, subjectName: r0.subject.name, subjectShort: r0.subject.short,
+          classIds: [], classShorts: [], groupIds: [], groupLabels: [], teacherIds: [], teacherNames: [],
+          duration: r0.duration, count: 1, joint: r0.joint, sources: [] }, extra || {});
+        recs.forEach(function (r) {
+          if (r.duration !== it.duration) issues.push(it.subjectName + ': duração diferente entre as linhas (' + it.duration + ' × ' + r.duration + '); usada ' + it.duration + '.');
+          if (it.classIds.indexOf(r.cls.id) === -1) { it.classIds.push(r.cls.id); it.classShorts.push(r.cls.short); }
+          if (it.groupIds.indexOf(r.group.id) === -1) { it.groupIds.push(r.group.id); it.groupLabels.push(r.groupLabel); }
+          if (r.teacher && it.teacherIds.indexOf(r.teacher.id) === -1) { it.teacherIds.push(r.teacher.id); it.teacherNames.push(r.teacher.short); }
+          it.sources.push(r.where);
+        });
+        return it;
+      };
+
+      // Several rows for the same subject + turma/grupo: the operator decides (Resolver…) between
+      // one lesson with every teacher, a split into Grupo 1/2/…, or separate lessons.
+      const cases = [];
+      keyOrder.forEach(function (key) {
+        const recs = recsByKey[key];
+        if (recs[0].joint || recs.length === 1) { order.push(merge(recs)); return; }
+        const r0 = recs[0];
+        const caseKey = matchKey(r0.subject.name) + '|' + normalizeText(r0.groupLabel);
+        const division = r0.group.entireclass ? divisionGroups(r0.cls, groups) : [];
+        const options = ['co'];
+        if (division.length === recs.length) options.push('groups');
+        options.push('separate');
+        const saved = S.manualMap.lessons[caseKey];
+        const choice = options.indexOf(saved) !== -1 ? saved : 'co';
+        const names = recs.map(function (r) { return r.teacher ? r.teacher.short : 'sem professor'; });
+        cases.push({ caseKey: caseKey, subjectName: r0.subject.name, groupLabel: r0.groupLabel, rows: names,
+          options: options, choice: choice, decided: options.indexOf(saved) !== -1,
+          division: division.map(function (g) { return groupLabel(r0.cls, g); }),
+          sameTeacher: names.every(function (n) { return n === names[0]; }) });
+        if (choice === 'co') {
+          order.push(merge(recs, { coTeaching: true }));
+        } else if (choice === 'groups') {
+          recs.forEach(function (r, i) {
+            order.push(merge([Object.assign({}, r, { group: division[i], groupLabel: groupLabel(r.cls, division[i]) })], { split: true }));
+          });
+        } else {
+          recs.forEach(function (r, i) { order.push(merge([r], { part: (i + 1) + '/' + recs.length })); });
         }
-        it.sources.push(where);
       });
 
       // Joint lessons must have both courses; different teachers on the two rows are kept, but flagged.
       order.forEach(function (it) {
         if (it.joint && it.classIds.length < 2) info.push(it.subjectName + ': conjunta com só uma turma ofertada neste semestre (' + it.classShorts.join(', ') + ').');
         if (it.joint && it.teacherIds.length > 1) info.push(it.subjectName + ': professores diferentes nas duas turmas — a aula fica com ' + it.teacherNames.join(' + ') + '.');
-        if (it.coTeaching) coTeaching.push(it.subjectName + ' (' + it.groupLabels.join(', ') + '): ' + (it.teacherNames.join(' + ') || 'sem professor'));
         if (!it.teacherIds.length) noTeacher.push(it.subjectName + ' (' + it.groupLabels.join(', ') + ')');
         const s = subjectById[it.subjectId];
         if (!(s.metaclassroomids || []).some(function (x) { return /^\*\d+$/.test(String(x)); })) {
@@ -2122,11 +2205,14 @@
         }
       });
 
-      // Already in the document: same subject and same groups.
+      // Already in the document: same subject and same groups (each existing lesson used once).
       const existing = {};
-      (t.lessons || []).forEach(function (l) { existing[l.subjectid + '|' + (l.groupids || []).slice().sort().join(',')] = l; });
+      (t.lessons || []).forEach(function (l) {
+        const k = l.subjectid + '|' + (l.groupids || []).slice().sort().join(',');
+        (existing[k] = existing[k] || []).push(l);
+      });
       order.forEach(function (it) {
-        const l = existing[it.subjectId + '|' + it.groupIds.slice().sort().join(',')];
+        const l = (existing[it.subjectId + '|' + it.groupIds.slice().sort().join(',')] || []).shift();
         if (!l) return;
         it.existingId = l.id;
         const diff = [];
@@ -2138,7 +2224,9 @@
       S.lessonPlan = {
         semester: sem, offered: offered, otherSemester: otherSem, items: order,
         toCreate: order.filter(function (it) { return !it.existingId; }),
-        issues: issues, info: info, noTeacher: noTeacher, coTeaching: coTeaching, existingLessons: (t.lessons || []).length
+        issues: issues, info: info, noTeacher: noTeacher, cases: cases, turmaCases: turmaCases,
+        turmaPending: turmaCases.filter(function (c) { return !c.decided; }).length,
+        undecided: cases.filter(function (c) { return !c.decided; }).length, existingLessons: (t.lessons || []).length
       };
       S.message = null;
     } catch (e) {
@@ -2531,6 +2619,10 @@
           S.docName + '" (' + S.ttgpid + ')? A lista vai num arquivo de auditoria.');
       case 'undoLessons':
         return ask('undoLessons', 'Apagar as ' + S.createdLessons.lessons.length + ' aula(s) criadas agora, com seus cartões?');
+      case 'openLessonResolver':
+        return openLessonResolver();
+      case 'lessonResolverApply':
+        return applyLessonResolver();
       case 'lessonIssuesCopy':
         return copyText(S.lessonPlan ? S.lessonPlan.issues.concat(S.lessonPlan.info).join('\n') : '', 'Relatório copiado.');
       case 'openResolver':
@@ -2541,7 +2633,7 @@
         return applyResolver();
       case 'clearManual':
         ensureManualMap();
-        S.manualMap = { subjects: {}, rooms: {} };
+        S.manualMap = { subjects: {}, rooms: {}, lessons: S.manualMap.lessons || {} };
         saveManualMap();
         return planSubjectRooms();
       case 'issuesCopy':
@@ -2985,12 +3077,22 @@
     add(UI.body, kpis([
       [p.toCreate.length, 'novas', p.toCreate.length ? 'warn' : 'ok'],
       [p.items.length - p.toCreate.length, 'já existem'],
-      [p.issues.length, 'pendências', p.issues.length ? 'warn' : 'ok'],
+      [p.issues.length + p.turmaPending, 'pendências', p.issues.length + p.turmaPending ? 'warn' : 'ok'],
       [p.otherSemester, 'outro semestre']
     ]));
     if (p.issues.length) {
       const c = el('div', 'callout');
       c.appendChild(el('span', null, p.issues.length + ' linha(s) não viram aula: disciplina, turma, grupo ou professor sem par, ou duração inválida.'));
+      add(UI.body, c);
+    }
+    if (p.cases.length || p.turmaCases.length) {
+      const c = el('div', 'callout');
+      const parts = [];
+      if (p.turmaCases.length) parts.push(p.turmaCases.length + ' linha(s) com turma a escolher' + (p.turmaPending ? ' (' + p.turmaPending + ' pendente(s), não criadas)' : ''));
+      if (p.cases.length) parts.push(p.cases.length + ' disciplina(s) em mais de uma linha na mesma turma' +
+        (p.undecided ? ' (' + p.undecided + ' sem decisão: por enquanto uma aula com todos os professores)' : ''));
+      c.appendChild(el('span', null, parts.join(' · ') + '.'));
+      c.appendChild(button('Decidir…', 'openLessonResolver', 'secondary', locked()));
       add(UI.body, c);
     }
     add(UI.body,
@@ -2999,12 +3101,12 @@
         c.appendChild(table(['Disciplina', 'Turma', 'Professor', 'Dur.', ''], p.items.map(function (it) {
           return { cls: it.existingId ? 'mute' : null, cells: [{ text: it.subjectShort, cls: 'k' }, it.groupLabels.join(' + '),
             it.teacherNames.join(' + ') || '—', String(it.duration),
-            { node: el('span', 'tag' + (it.existingId ? '' : ' new'), it.existingId ? 'existe' : (it.joint ? 'conjunta' : 'nova')) }] };
+            { node: el('span', 'tag' + (it.existingId ? '' : ' new'), it.existingId ? 'existe' : (it.joint ? 'conjunta'
+              : it.coTeaching ? 'co-docência' : it.split ? 'grupo' : it.part ? 'parte ' + it.part : 'nova')) }] };
         }), ['27%', '26%', '25%', '8%', '14%']));
       }),
       warningsFold([
         ['Sem professor na planilha (criadas sem professor)', p.noTeacher],
-        ['Mais de uma linha da mesma turma → uma aula com todos os professores', p.coTeaching],
         ['Avisos', p.info]
       ]));
     add(UI.body, p.toCreate.length
@@ -3015,6 +3117,102 @@
       (p.issues.length || p.info.length) ? ['Copiar relatório', 'lessonIssuesCopy'] : null,
       S.createdLessons ? ['Desfazer criação', 'undoLessons', 'danger', locked()] : null
     ]));
+  }
+
+  // ---------------------------------------------------------------- lesson decisions modal
+
+  /**
+   * Modal "Linhas repetidas": one select per subject that appears in several rows of the same
+   * turma/grupo. Choices persist per timetable (manual map, bucket `lessons`) and only reach
+   * EduPage through "Criar aulas".
+   */
+  function openLessonResolver() {
+    const p = S.lessonPlan;
+    if (!p) return;
+    closeResolver();
+    const overlay = el('div', 'overlay');
+    overlay.id = 'resolver';
+    const box = el('div', 'modal');
+    const head = el('div', 'mh');
+    head.appendChild(el('h3', null, 'Decidir turmas e linhas repetidas'));
+    const x = button('×', 'resolverClose', 'icon');
+    x.title = 'Fechar';
+    head.appendChild(x);
+    box.appendChild(head);
+    const body = el('div', 'mb');
+    body.appendChild(el('p', 'lede', 'Turma a escolher: a linha só vira aula depois da escolha. Linhas repetidas: o que elas significam ' +
+      '("Dividir" só aparece quando a turma tem tantos grupos quanto linhas). Uma turma escolhida que já tem a disciplina vira ' +
+      'linha repetida na próxima comparação. As escolhas ficam salvas para "' + S.docName + '".'));
+    if (p.turmaCases.length) {
+      body.appendChild(el('h4', null, 'Turma a escolher · ' + p.turmaCases.length));
+      p.turmaCases.forEach(function (c) {
+        const line = el('div', 'rrow');
+        const lab = el('div', 'rlabel', c.where);
+        lab.appendChild(el('small', null, c.why + ' · ' + c.teacher));
+        line.appendChild(lab);
+        const sel = document.createElement('select');
+        sel.setAttribute('data-key', c.caseKey);
+        sel.setAttribute('data-kind', 'turma');
+        sel.appendChild(new Option('— escolher —', ''));
+        c.candidates.forEach(function (sh) { sel.appendChild(new Option(sh, sh)); });
+        if (c.candidates.length > 1) sel.appendChild(new Option('Todas: ' + c.candidates.join(' + ') + ' (uma aula em cada)', ALL_CLASSES));
+        sel.appendChild(new Option('Ignorar esta linha', SKIP));
+        sel.value = c.choice || '';
+        if (!c.decided) sel.className = 'sugg';
+        line.appendChild(sel);
+        body.appendChild(line);
+      });
+    }
+    const pending = p.cases.filter(function (c) { return !c.decided; });
+    const done = p.cases.filter(function (c) { return c.decided; });
+    [['Linhas repetidas — sem decisão', pending], ['Linhas repetidas — já decididas', done]].forEach(function (sec) {
+      if (!sec[1].length) return;
+      body.appendChild(el('h4', null, sec[0] + ' · ' + sec[1].length));
+      sec[1].forEach(function (c) {
+        const line = el('div', 'rrow');
+        const lab = el('div', 'rlabel', c.subjectName + ' · ' + c.groupLabel);
+        lab.appendChild(el('small', null, c.rows.map(function (n, i) { return (i + 1) + 'ª linha: ' + n; }).join(' · ') +
+          (c.sameTeacher ? ' — mesmo professor' : '')));
+        line.appendChild(lab);
+        const sel = document.createElement('select');
+        sel.setAttribute('data-key', c.caseKey);
+        c.options.forEach(function (o) {
+          let text = LESSON_CHOICES[o];
+          if (o === 'co') text = c.sameTeacher ? 'Uma aula só (linha duplicada)' : 'Uma aula com ' + c.rows.join(' + ');
+          if (o === 'groups') text = 'Dividir: ' + c.division.map(function (g, i) { return g.replace(/^.*\//, '') + ' = ' + c.rows[i]; }).join(' · ');
+          if (o === 'separate') text = c.rows.length + ' aulas separadas, turma inteira';
+          sel.appendChild(new Option(text, o));
+        });
+        sel.value = c.choice;
+        if (!c.decided) sel.className = 'sugg';
+        line.appendChild(sel);
+        body.appendChild(line);
+      });
+    });
+    box.appendChild(body);
+    const foot = el('div', 'mf');
+    foot.appendChild(button('Cancelar', 'resolverClose', 'ghost'));
+    const ok = button('Aplicar', 'lessonResolverApply', 'primary');
+    ok.style.width = 'auto';
+    foot.appendChild(ok);
+    box.appendChild(foot);
+    overlay.appendChild(box);
+    overlay.addEventListener('click', function (ev) { if (ev.target === overlay) closeResolver(); });
+    UI.shadow.appendChild(overlay);
+    S.resolverOpen = true;
+  }
+
+  /** Save every select of the lesson modal (all become decided), persist and re-plan. */
+  function applyLessonResolver() {
+    const sels = UI.shadow.querySelectorAll('#resolver select');
+    Array.prototype.forEach.call(sels, function (sel) {
+      const key = sel.getAttribute('data-key');
+      if (sel.value) S.manualMap.lessons[key] = sel.value;
+      else delete S.manualMap.lessons[key];
+    });
+    saveManualMap();
+    closeResolver();
+    return planLessons();
   }
 
   // ---------------------------------------------------------------- resolver modal
