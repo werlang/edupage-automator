@@ -2518,10 +2518,10 @@
 
   /** True when a teacher's timeoff blocks any of the given period numbers on that day. */
   function timeoffBlocks(timeoff, day, periods) {
-    const week = Array.isArray(timeoff) && timeoff[0];
-    const row = Array.isArray(week) ? (week.length === 1 ? week[0] : week[day]) : null;
-    if (row == null) return false;
-    const str = String(row);
+    // Grid [[[mon, tue, wed, thu, fri]]]; "fully available" is [[["1"]]] (one cell for everything).
+    const days = Array.isArray(timeoff) && Array.isArray(timeoff[0]) && Array.isArray(timeoff[0][0]) ? timeoff[0][0] : null;
+    if (!days || !days.length) return false;
+    const str = String(days.length === 1 ? days[0] : days[day] == null ? '' : days[day]);
     if (str.length === 1) return str === '0';
     return periods.some(function (p) { return str.charAt(p) === '0'; });
   }
