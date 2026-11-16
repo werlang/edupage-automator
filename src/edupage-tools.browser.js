@@ -24,6 +24,8 @@
  *    from columns C, F, Q, V, AG, AJ, P/U (oferta = ["S1","S2"] where the column holds "V"). Read-only; never touches EduPage.
  *    Column D "Turma conjunta A/B" binds rows of both courses with the same discipline name:
  *    `turmaConjunta = {cursos, turmas, prefixo:"TSI1/ECA8"}` (lower year first).
+ *    Column D "2 pres./1 semi-pres." → `periodosPresenciais: 2, periodosSemiPresenciais: 1`; only
+ *    the presential periods become lesson duration (tool 7).
  * 3. Criar disciplinas: from that JSON, adds one `subjects` row per distinct (turma prefix,
  *    discipline): name "ECA1 - Cálculo I", short "ECA1-CalI" (initials, or first 3 letters for
  *    one word, plus Roman numerals, no accents; prefix = course + year of the turma), then sets
@@ -429,6 +431,17 @@
   }
 
   /**
+   * Column D "A pres./B semi-pres." (e.g. "2 pres./1 semi-pres."): presential and semi-presential
+   * weekly periods. Only the presential ones enter the timetable.
+   * @param {string} value
+   * @returns {{presenciais:number, semiPresenciais:number}|null} null when D has no such mark
+   */
+  function semiPresentialSplit(value) {
+    const m = String(value == null ? '' : value).match(/(\d+)\s*pres[a-z]*\.?\s*\/\s*(\d+)\s*semi[\s-]*pres/i);
+    return m ? { presenciais: Number(m[1]), semiPresenciais: Number(m[2]) } : null;
+  }
+
+  /**
    * Discipline name without the curriculum prefix:
    * "Matriz 451/2024-1 - Física - Mecânica" -> "Física - Mecânica".
    * @param {string} value
@@ -499,6 +512,21 @@
       // Column D "Turma conjunta ECA/TSI": the pair is bound later by bindJointClasses().
       const joint = String(r[colIndex('D')] || '').match(/turma\s+conjunta\s+([A-Za-z]+)\s*\/\s*([A-Za-z]+)/i);
       if (joint) item.turmaConjunta = { cursos: [joint[1].toUpperCase(), joint[2].toUpperCase()] };
+      // Column D "2 pres./1 semi-pres.": only the presential periods become the lesson.
+      const split = semiPresentialSplit(r[colIndex('D')]);
+      if (split) {
+        item.periodosPresenciais = split.presenciais;
+        item.periodosSemiPresenciais = split.semiPresenciais;
+        const ead = eadDuration(r[colIndex('AJ')]);
+        if (ead) {
+          warnings.push('Linha ' + (i + 1) + ': coluna D "' + String(r[colIndex('D')]).trim() + '" e EAD (AJ) = ' + ead +
+            ' ao mesmo tempo — usados ' + split.presenciais + ' presenciais da coluna D; confira.');
+        }
+        if (total !== null && split.presenciais + split.semiPresenciais !== total) {
+          warnings.push('Linha ' + (i + 1) + ': coluna D "' + String(r[colIndex('D')]).trim() + '" soma ' +
+            (split.presenciais + split.semiPresenciais) + ', mas o total de períodos é ' + total + ' — usados ' + split.presenciais + ' presenciais.');
+        }
+      }
       // Columns P / U hold "V" when the row is offered in semester 1 / 2 (both = whole year).
       const oferta = [];
       if (/^v$/i.test(String(r[colIndex('P')] || '').trim())) oferta.push('S1');
@@ -2179,10 +2207,14 @@
           issues.push(where + ': disciplina "' + subjectName + '" ' + (subjectByKey.count(subjectName) ? 'aparece mais de uma vez' : 'não existe') + ' no EduPage (Cadastros → Disciplinas).');
           return;
         }
-        // Only presential periods enter the timetable: a 100% EAD row has no lesson.
+        // Only presential periods enter the timetable: a 100% EAD row has no lesson. Column D
+        // "A pres./B semi-pres." gives them directly (A); otherwise total − EAD.
         const total = d.totalPeriodosSemanais;
-        const duration = total === null || total === undefined ? null : total - (d.duracaoEad || 0);
-        if (duration === 0) { eadOnly.push(where + ' — ' + total + ' período(s), todos EAD'); return; }
+        const semi = Number.isInteger(d.periodosPresenciais);
+        const duration = semi ? d.periodosPresenciais
+          : total === null || total === undefined ? null : total - (d.duracaoEad || 0);
+        if (semi) info.push(where + ': ' + d.periodosPresenciais + ' pres./' + d.periodosSemiPresenciais + ' semi-pres. → aula com ' + d.periodosPresenciais + ' período(s).');
+        if (duration === 0) { eadOnly.push(where + ' — ' + total + ' período(s), ' + (semi ? 'nenhum presencial' : 'todos EAD')); return; }
         if (duration === null || !Number.isInteger(duration) || duration < 1) {
           issues.push(where + ': duração inválida (total ' + total + ', EAD ' + d.duracaoEad + ').');
           return;
@@ -3987,6 +4019,7 @@
       refresh: refresh,
       reportJson: reportJson,
       parseDistribution: parseDistribution,
+      semiPresentialSplit: semiPresentialSplit,
       subjectShort: subjectShort,
       turmaPrefix: turmaPrefix,
       parseRooms: parseRooms
