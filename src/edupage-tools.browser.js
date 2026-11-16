@@ -9,7 +9,8 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc. · Preferências · Aulas). Each tab is
+ * Layout: three nav groups (Professores → Disponibilidade, Preferências; Cadastros → Disciplinas, Salas, Salas × Disciplinas;
+ * Aulas → Criar aulas, Reuniões). Each tab is
  * file → numbers → one primary action; lists and warnings are collapsed; confirmations and
  * messages live in the footer. Loading a file runs the read-only comparison automatically.
  *
@@ -119,7 +120,8 @@
     lessonRoomsBackup: null,
     meetingPlans: {},
     meetingBackups: {},
-    meetingData: null
+    meetingData: null,
+    groupTab: {}
   };
 
   // ---------------------------------------------------------------- page context
@@ -1360,7 +1362,7 @@
       if (manual === SKIP) return;
       const subject = (manual ? subIndex.get(manual) : subIndex.get(name)) || jointOf[matchKey(name)];
       const label = name + ' (linha ' + r.__line + ')';
-      if (!subject) { issues.push(label + ': sala simultânea sem disciplina no EduPage (resolva na aba Salas × Disc.).'); return; }
+      if (!subject) { issues.push(label + ': sala simultânea sem disciplina no EduPage (resolva em Cadastros → Salas × Disciplinas).'); return; }
       (parts[subject.id] = parts[subject.id] || []).push({ row: r, label: label });
     });
     const bySubject = {};
@@ -2174,7 +2176,7 @@
         const subjectName = prefix + ' - ' + d.disciplina;
         const subject = subjectByKey.get(subjectName);
         if (!subject) {
-          issues.push(where + ': disciplina "' + subjectName + '" ' + (subjectByKey.count(subjectName) ? 'aparece mais de uma vez' : 'não existe') + ' no EduPage (aba Disciplinas).');
+          issues.push(where + ': disciplina "' + subjectName + '" ' + (subjectByKey.count(subjectName) ? 'aparece mais de uma vez' : 'não existe') + ' no EduPage (Cadastros → Disciplinas).');
           return;
         }
         // Only presential periods enter the timetable: a 100% EAD row has no lesson.
@@ -2286,7 +2288,7 @@
         if (!it.teacherIds.length) noTeacher.push(it.subjectName + ' (' + it.groupLabels.join(', ') + ')');
         const s = subjectById[it.subjectId];
         if (!(s.metaclassroomids || []).some(function (x) { return /^\*\d+$/.test(String(x)); })) {
-          info.push(it.subjectName + ': disciplina sem salas — a aula fica sem sala (aba Salas × Disc.).');
+          info.push(it.subjectName + ': disciplina sem salas — a aula fica sem sala (Cadastros → Salas × Disciplinas).');
         }
       });
 
@@ -2587,7 +2589,7 @@
         : matchKey(String(c.name).replace(/^.* - /, '')) === matchKey(M.room.name);
     });
     const roomLabel = M.room.short || M.room.name;
-    if (rooms.length !== 1) issues.push(rooms.length ? 'Mais de uma sala "' + roomLabel + '": ' + rooms.map(function (c) { return c.name; }).join(', ') : 'Sala "' + roomLabel + '" não existe no EduPage (aba Salas).');
+    if (rooms.length !== 1) issues.push(rooms.length ? 'Mais de uma sala "' + roomLabel + '": ' + rooms.map(function (c) { return c.name; }).join(', ') : 'Sala "' + roomLabel + '" não existe no EduPage (Cadastros → Salas).');
     const room = rooms.length === 1 ? rooms[0] : null;
 
     // Consecutive periods from the start one.
@@ -2809,15 +2811,22 @@
 
   const UI = {};
 
-  /** Tabs, in workflow order. */
+  /** Tabs, in workflow order. `group` puts them under one of TAB_GROUPS (two-level nav). */
   const TABS = [
-    { id: 'teachers', label: 'Profs.' },
-    { id: 'subjects', label: 'Disciplinas' },
-    { id: 'rooms', label: 'Salas' },
-    { id: 'subjectRooms', label: 'Salas×Disc.' },
-    { id: 'prefs', label: 'Preferências' },
-    { id: 'lessons', label: 'Aulas' },
-    { id: 'meetings', label: 'Reuniões' }
+    { id: 'teachers', label: 'Disponibilidade', group: 'profs' },
+    { id: 'prefs', label: 'Preferências', group: 'profs' },
+    { id: 'subjects', label: 'Disciplinas', group: 'cad' },
+    { id: 'rooms', label: 'Salas', group: 'cad' },
+    { id: 'subjectRooms', label: 'Salas × Disciplinas', group: 'cad' },
+    { id: 'lessons', label: 'Criar aulas', group: 'aulas' },
+    { id: 'meetings', label: 'Reuniões', group: 'aulas' }
+  ];
+
+  /** Top-level groups of the nav; the second row shows only the tabs of the open group. */
+  const TAB_GROUPS = [
+    { id: 'profs', label: 'Professores' },
+    { id: 'cad', label: 'Cadastros' },
+    { id: 'aulas', label: 'Aulas' }
   ];
 
   /** Panel stylesheet. One accent (blue) for actions, amber only for writes, muted everything else. */
@@ -2836,10 +2845,17 @@
     '.spin.on{visibility:visible}@keyframes s{to{transform:rotate(360deg)}}',
     '.icon{margin-left:auto;background:none;border:none;color:#9ca3af;font-size:16px;line-height:1;padding:2px 6px;cursor:pointer;border-radius:6px}',
     '.icon:hover{background:#1f2937;color:#e5e7eb}',
-    '.tabs{display:flex;gap:2px;padding:6px 8px 0;border-bottom:1px solid #1f2937}',
-    '.tab{flex:1 1 auto;background:none;border:none;border-bottom:2px solid transparent;color:#9ca3af;padding:7px 1px 8px;',
-    'font:inherit;font-size:11.5px;letter-spacing:-.1px;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}',
+    '.tabs{border-bottom:1px solid #1f2937;padding:8px 12px 0}',
+    '.groups{display:grid;grid-template-columns:repeat(3,1fr);gap:3px;padding:3px;background:#0b0d13;border:1px solid #1f2937;border-radius:10px}',
+    '.grp{background:none;border:none;border-radius:7px;color:#9ca3af;padding:6px 8px;font:inherit;font-size:12px;font-weight:550;cursor:pointer;',
+    'display:flex;align-items:center;justify-content:center;gap:6px}',
+    '.grp:hover{color:#e5e7eb;background:#131a26}.grp.on{color:#f8fafc;background:#1e293b;box-shadow:inset 0 0 0 1px #334155}',
+    '.dot{width:6px;height:6px;border-radius:50%;background:#f59e0b}',
+    '.subtabs{display:flex;gap:16px;padding:0 2px;margin-top:6px;overflow-x:auto;scrollbar-width:none}',
+    '.tab{flex:0 0 auto;background:none;border:none;border-bottom:2px solid transparent;color:#9ca3af;padding:6px 0 8px;',
+    'font:inherit;font-size:12px;cursor:pointer;display:flex;align-items:center;gap:5px;white-space:nowrap}',
     '.tab:hover{color:#e5e7eb}.tab.on{color:#f8fafc;border-bottom-color:#3b82f6}',
+    '.grp:focus-visible,.tab:focus-visible{outline:2px solid #3b82f6;outline-offset:1px}',
     '.badge{font-size:10.5px;min-width:17px;padding:0 5px;border-radius:99px;background:#1f2937;color:#cbd5e1;text-align:center}',
     '.badge.warn{background:#78350f;color:#fde68a}.badge.ok{background:#052e16;color:#86efac}',
     '.body{padding:14px 14px 10px;overflow:auto;display:flex;flex-direction:column;gap:12px}',
@@ -2977,6 +2993,7 @@
   function onAction(action, btn) {
     if (action.indexOf('tab:') === 0) {
       S.tab = action.slice(4);
+      S.groupTab[TABS.filter(function (t) { return t.id === S.tab; })[0].group] = S.tab;
       try { localStorage.setItem('edu-tools-tab', S.tab); } catch (e) { /* ignore */ }
       return render();
     }
@@ -3280,14 +3297,38 @@
     UI.spin.className = 'spin' + (S.busy || S.loading ? ' on' : '');
 
     UI.tabs.innerHTML = '';
-    TABS.forEach(function (t) {
+    const cur = TABS.filter(function (t) { return t.id === S.tab; })[0];
+    const groups = el('div', 'groups');
+    groups.setAttribute('role', 'tablist');
+    TAB_GROUPS.forEach(function (g) {
+      const own = TABS.filter(function (t) { return t.group === g.id; });
+      // A group opens on its last used tab (or its first).
+      const target = own.filter(function (t) { return t.id === S.groupTab[g.id]; })[0] || own[0];
+      const b = el('button', 'grp' + (cur.group === g.id ? ' on' : ''));
+      b.type = 'button';
+      b.setAttribute('data-action', 'tab:' + target.id);
+      b.setAttribute('aria-pressed', String(cur.group === g.id));
+      b.appendChild(el('span', null, g.label));
+      // Something to do in a tab of another group: a small amber dot.
+      if (cur.group !== g.id && own.some(function (t) { const x = tabBadge(t.id); return x && x[1] === 'warn'; })) {
+        const d = el('span', 'dot');
+        d.title = 'Há pendências neste grupo';
+        b.appendChild(d);
+      }
+      groups.appendChild(b);
+    });
+    UI.tabs.appendChild(groups);
+    const sub = el('div', 'subtabs');
+    TABS.filter(function (t) { return t.group === cur.group; }).forEach(function (t) {
       const b = el('button', 'tab' + (S.tab === t.id ? ' on' : ''));
+      b.type = 'button';
       b.setAttribute('data-action', 'tab:' + t.id);
       b.appendChild(el('span', null, t.label));
       const badge = tabBadge(t.id);
       if (badge) b.appendChild(el('span', 'badge ' + badge[1], String(badge[0])));
-      UI.tabs.appendChild(b);
+      sub.appendChild(b);
     });
+    UI.tabs.appendChild(sub);
 
     UI.body.innerHTML = '';
     ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings })[S.tab]();
@@ -3321,7 +3362,7 @@
   /** Tab "Professores". */
   function renderTeachers() {
     const restricted = restrictedTeachers();
-    add(UI.body, el('p', 'lede', 'Deixa todos os professores disponíveis em todos os períodos. Atenção: isso apaga também os turnos da Regra 3 (aba Preferências).'));
+    add(UI.body, el('p', 'lede', 'Deixa todos os professores disponíveis em todos os períodos. Atenção: isso apaga também os turnos da Regra 3 (Professores → Preferências).'));
     if (S.loading && !S.teachers.length) { add(UI.body, el('div', 'empty', 'Lendo professores…')); return; }
     add(UI.body,
       kpis([[S.teachers.length, 'professores'], [restricted.length, 'com restrição', restricted.length ? 'warn' : 'ok']]),
@@ -3547,13 +3588,13 @@
       picker('fileSubjectRooms', 'CSV de salas por disciplina (simultâneas)…',
         S.subjectRoomsCsv ? [shortFile(S.subjectRoomsCsv.source) + ' · ' + S.subjectRoomsCsv.rows.length + ' linhas'] : []));
     if (!S.csv) {
-      add(UI.body, el('div', 'empty', 'Os mesmos CSVs da aba Disciplinas (carregue todos os cursos juntos, por causa das conjuntas).'));
+      add(UI.body, el('div', 'empty', 'Os mesmos CSVs de Cadastros → Disciplinas (carregue todos os cursos juntos, por causa das conjuntas).'));
       add(UI.body, S.createdLessons ? links([['Desfazer criação', 'undoLessons', 'danger', locked()]]) : null);
       return;
     }
     const p = S.lessonPlan;
     if (!p) {
-      add(UI.body, el('div', 'empty', S.busy ? 'Comparando com o EduPage…' : 'Crie as disciplinas antes (aba Disciplinas).'),
+      add(UI.body, el('div', 'empty', S.busy ? 'Comparando com o EduPage…' : 'Crie as disciplinas antes (Cadastros → Disciplinas).'),
         button('Comparar com o EduPage', 'planLessons', 'secondary', locked()));
       add(UI.body, S.createdLessons ? links([['Desfazer criação', 'undoLessons', 'danger', locked()]]) : null);
       return;
