@@ -984,3 +984,29 @@ test('Blocos…: a row changed in the modal (even back to the default cut) is ti
   assert.equal(r.manual, false);
   assert.equal(P.I.S.reblockPick[r.key], true);
 });
+
+test('Preferências: "Garantia de 1 dia Livre" is not managed (left as it is, even for whoever waived)', async () => {
+  const db = doc([]);
+  db.cardrelationships = [
+    { id: 'r1', note: 'Regra Geral 1: Tentativa segundo dia livre (efetivo)', typ: 'a_0', teacherids: [], disabled: true },
+    { id: 'r2', note: 'Regra Geral 2: Máximo de 4 Períodos Consecutivos', typ: 'a_6', teacherids: [], disabled: true },
+    { id: 'r3', note: 'Regra Geral 2: Jornada máxima 8h', typ: 'a_19', teacherids: [], disabled: true },
+    { id: 'r4', note: 'Regra 2: Evita mais de 3 perídos (blocos de 4+ da mesma disciplina)', typ: 'a_10', teacherids: [], disabled: true },
+    { id: 'r5', note: 'Capacitação: 2 dias Livres', typ: 'a_0', teacherids: [], disabled: true },
+    { id: 'r6', note: 'Preparação Segunda OU Sexta', typ: 'a_0', teacherids: [], disabled: true },
+    { id: 'g', note: 'Garantia de 1 dia Livre', typ: 'a_0', teacherids: ['t2'], disabled: false }
+  ];
+  const P = loadPanel(db);
+  P.I.S.gsh = 'abcdef12';
+  // Columns A..R; Ana answers Regra 1 with preparation Segunda, Sexta and waives it (G); Beto has no answer.
+  const row = (cells) => { const r = new Array(18).fill(''); Object.entries(cells).forEach(([i, v]) => { r[i] = v; }); return r.map((c) => '"' + c + '"').join(','); };
+  const csv = [row({ 0: 'Carimbo', 1: 'E-mail', 2: 'Nome', 3: 'Escolha a regra', 4: 'Dias de preparação' }),
+    row({ 0: '20/10/2026 06:32:25', 1: 'ana@x', 2: 'Ana Souza', 3: 'Regra Geral 1', 4: 'Segunda, Sexta', 6: 'Sim, abdico' })].join('\n');
+  P.I.S.prefsCsv = P.I.parsePreferences(csv, 'form.csv');
+  await P.I.planPreferences();
+  const p = P.I.S.prefPlan;
+  assert.ok(p, 'plan built');
+  assert.ok(!p.items.some((i) => i.id === 'g'), 'Garantia must not be in the managed relations');
+  assert.ok(!p.issues.concat(p.info).some((x) => /Garantia/.test(x)), p.issues.concat(p.info).join('\n'));
+  assert.deepEqual([...p.items.find((i) => i.id === 'r6').after].sort(), ['t1', 't2']);
+});

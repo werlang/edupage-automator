@@ -33,9 +33,9 @@
  * 4. Salas (CSV "Alocação Salas de Aula - Salas"): adds one `classrooms` row per real room —
  *    name "<Bloco> - <Sala>", short "Abreviação". Aggregation rows ("Agrega …") are not created;
  *    they are expanded into their member rooms for tool 5.
- * 6. Preferências (CSV do formulário): Regra Geral 1/2 (+ jornada 8h, blocos), Capacitação (2 dias livres),
- *    Garantia de 1 dia Livre (exceto quem abdicou) e dia de preparação →
- *    `cardrelationships.teacherids` das relações com essas notas (só para quem respondeu);
+ * 6. Preferências (CSV do formulário): Regra Geral 1/2 (+ jornada 8h, blocos), Capacitação (2 dias livres)
+ *    e dia de preparação → `cardrelationships.teacherids` das relações com essas notas
+ *    ("Garantia de 1 dia Livre" não é gerenciada: fica como está no EduPage);
  *    Regra Geral 3 → `teachers.timeoff` com os turnos indisponíveis, exceto quarta T5–T6
  *    (Reunião Docente). docs/teacher-preferences.md.
  * 5. Salas das disciplinas (CSV "… - Disciplinas"): maps rows to subjects "<Curso><Ano> - <Disciplina>"
@@ -80,7 +80,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.27.0';
+  const VERSION = '1.28.0';
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   /** Fields re-read to prove that only `timeoff` changed. */
   const TEACHER_FIELDS = ['id', 'firstname', 'lastname', 'name', 'short', 'color', 'timeoff',
@@ -1691,9 +1691,8 @@
     r2h8: 'Regra Geral 2: Jornada máxima 8h',
     r2blocks: 'Regra 2: Evita mais de 3 perídos (blocos de 4+ da mesma disciplina)',
     // Capacitação = like Regra 1, but with two free days instead of "Regra Geral 1".
-    cap: 'Capacitação: 2 dias Livres',
-    // Everyone who answered (Regra 1/2/3) except those who gave up their preparation day.
-    guarantee: 'Garantia de 1 dia Livre'
+    cap: 'Capacitação: 2 dias Livres'
+    // "Garantia de 1 dia Livre" is deliberately not managed (left as it is in EduPage).
   };
   const WEEKDAYS = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta'];
 
@@ -1807,7 +1806,6 @@
         prep: parseWeekdays(rule === 'r2' ? cell('H') : rule === 'cap' ? cell('R') : cell('E')),
         h8: normalizeText(cell('I')) === 'sim',
         noBlocks: /nao quero/.test(normalizeText(cell('J'))),
-        waive: !!(cell('G') || cell('L') || cell('Q')),
         // "Reunião docente (quarta 16h45) conta como dia presencial?" — F (Regra 1), K (Regra 2),
         // P (Regra 3); Capacitação has no such question.
         meeting: normalizeText(rule === 'r1' ? cell('F') : rule === 'r2' ? cell('K') : rule === 'r3' ? cell('P') : '') === 'sim',
@@ -1820,7 +1818,7 @@
 
   /** Answer assumed for a teacher who is in EduPage but not in the form: Regra 1, Segunda OU Sexta. */
   const DEFAULT_ANSWER = { line: null, at: '', email: '', name: '', rule: 'r1', ruleText: 'padrão (sem resposta)',
-    prep: [0, 4], h8: false, noBlocks: false, waive: false };
+    prep: [0, 4], h8: false, noBlocks: false };
 
   /** "20/10/2026 06:32:25" -> sortable number (0 when unparseable). */
   function formTime(value) {
@@ -1830,7 +1828,7 @@
 
   /**
    * Plan: for every teacher, the managed relations (Regra Geral 1, Regra Geral 2 and its two
-   * extras, Capacitação, Garantia, every "Preparação …") must contain them exactly where the form
+   * extras, Capacitação, every "Preparação …") must contain them exactly where the form
    * says. A teacher registered in EduPage without an answer counts as Regra Geral 1 + "Preparação
    * Segunda OU Sexta" (DEFAULT_ANSWER). Every mismatch is reported.
    */
@@ -1885,7 +1883,7 @@
       });
 
       // Teachers registered in EduPage who did not answer: treated as if they had chosen
-      // Regra Geral 1 with preparation "Segunda OU Sexta" (and therefore Garantia de 1 dia Livre).
+      // Regra Geral 1 with preparation "Segunda OU Sexta".
       const defaulted = [];
       teachers.forEach(function (x) {
         if (byTeacher[x.id]) return;
@@ -1928,8 +1926,6 @@
           timeoffItems.push({ id: tid, short: label, shifts: shiftsLabel(a.shifts), before: cur, after: next,
             changed: JSON.stringify(cur) !== JSON.stringify(next) });
         }
-        if (a.waive) info.push(label + ': abdicou do dia de preparação → fora de "' + PREF_RULES.guarantee + '"');
-        else got.push(put(PREF_RULES.guarantee, tid, label));
         perTeacher.push({ id: tid, short: label, rule: a.rule, relations: got.filter(Boolean) });
       });
 

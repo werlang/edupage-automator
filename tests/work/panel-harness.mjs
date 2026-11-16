@@ -18,7 +18,7 @@ export function loadPanel(db, hooks, store = {}) {
   let src = fs.readFileSync(SRC, 'utf8')
     .replace(/\n    buildUI\(\);/, '\n')
     .replace(/\n    render\(\);\n    refresh\(\);/, '\n')
-    .replace(/\n  init\(\);\n\}\)\(\);\s*$/, '\n  window.__internals = { S, planPrevious, applyPrevBlocks, applyPrevAdds, prevToAdd, applyReblockLessons, applyBlockResolver, UI, undoPrevBlocks, discardPrevBackup, prevToSwitch, planLessons, onAction };\n  init();\n})();\n');
+    .replace(/\n  init\(\);\n\}\)\(\);\s*$/, '\n  window.__internals = { S, planPrevious, applyPrevBlocks, applyPrevAdds, prevToAdd, applyReblockLessons, applyBlockResolver, UI, undoPrevBlocks, discardPrevBackup, prevToSwitch, planLessons, onAction, planPreferences, parsePreferences };\n  init();\n})();\n');
   if (!src.includes('window.__internals')) throw new Error('panel source layout changed: cannot expose internals');
   let nextId = 1000;
   const calls = [];
