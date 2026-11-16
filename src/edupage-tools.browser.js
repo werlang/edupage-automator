@@ -9,8 +9,7 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: three nav groups (Professores → Disponibilidade, Preferências; Cadastros → Disciplinas, Salas, Salas × Disciplinas;
- * Aulas → Criar aulas, Reuniões). Each tab is
+ * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc. · Preferências · Aulas · Reuniões · Anterior). Each tab is
  * file → numbers → one primary action; lists and warnings are collapsed; confirmations and
  * messages live in the footer. Loading a file runs the read-only comparison automatically.
  *
@@ -53,6 +52,11 @@
  *    "Reunião de Ensino" (terça M5–M6, S05; teachers ticked in the panel, saved per timetable):
  *    subject without class + one lesson whose card is placed and locked. Backup + verify + undo. Unresolved rows are pendências;
  *    audit file + verify (fields + card count) + undo (remove lessons).
+ * 9. Anterior (XML "aSc Timetables 2012" do horário anterior): compara cada disciplina × turma/grupo
+ *    com as aulas deste horário (nome, turma, carga, blocos) num painel comparativo. Onde só a divisão
+ *    em blocos mudou, o operador escolhe manter ou voltar para a antiga → `update/add/remove lessons`
+ *    (não troca: cartão alocado, ou aulas do par com professor/sala/termo diferentes). Relê o par antes de
+ *    gravar; backup com progresso por bloco de envio; verify relendo o par inteiro; undo repetível.
  *
  * Safety (AGENTS.md §2)
  * ---------------------
@@ -123,6 +127,14 @@
     meetingPlans: {},
     meetingBackups: {},
     meetingData: null,
+    prevXml: null,
+    prevPlan: null,
+    prevChoices: {},
+    prevAdds: {},
+    prevBackups: [],
+    prevBackupsKey: null,
+    prevBackupsDropped: {},
+    prevSaveOk: true,
     groupTab: {}
   };
 
@@ -245,6 +257,7 @@
       const t = await fetchTables({ globals: ['tt_name', 'tt_version'], teachers: TEACHER_FIELDS });
       S.docName = (t.globals && t.globals[0] && t.globals[0].tt_name) || '';
       S.teachers = t.teachers || [];
+      ensurePrevBackups();
     } catch (e) {
       S.message = { kind: 'error', text: 'Erro ao ler os professores: ' + e.message };
     } finally {
@@ -2076,6 +2089,32 @@
 
   /** Card length limit: one shift has 6 periods (M1–M6, T1–T6, N1–N6). */
   const MAX_DURATION = 6;
+
+  /** "3+2" label of a block list. */
+  function blocksLabel(blocks) { return blocks.join('+'); }
+
+  /**
+   * EduPage lessons for a block list: a lesson has one card length (`durationperiods`) and
+   * `count` cards, so each distinct size is one lesson: [3,2] → 3×1 + 2×1; [2,2] → 2×2.
+   * @param {number[]} blocks
+   * @returns {{duration:number, count:number}[]} largest first
+   */
+  function blockLessons(blocks) {
+    const out = [];
+    blocks.slice().sort(function (x, y) { return y - x; }).forEach(function (b) {
+      const last = out[out.length - 1];
+      if (last && last.duration === b) last.count += 1;
+      else out.push({ duration: b, count: 1 });
+    });
+    return out;
+  }
+
+  /** Blocks of existing EduPage lessons (each lesson = count × durationperiods), largest first. */
+  function lessonsBlocks(lessons) {
+    const b = [];
+    lessons.forEach(function (l) { for (let i = 0; i < (l.count || 0); i += 1) b.push(l.durationperiods); });
+    return b.sort(function (x, y) { return y - x; });
+  }
   /** Lesson room pool: use the subject's rooms (Ótima/Normal set in "Salas × Disc."). */
   const LESSON_ROOMS = [['*subject']];
   /** Fields re-read to verify created lessons. */
@@ -2535,6 +2574,930 @@
     }
   }
 
+  // ---------------------------------------------------------------- previous timetable (aSc XML) × current lessons
+
+  /** Lesson fields read for the comparison, kept in the backup and restored by undo. */
+  const PREV_LESSON_FIELDS = ['id', 'subjectid', 'teacherids', 'classids', 'groupids', 'count', 'durationperiods', 'metaclassroomidss',
+    'termsdefid', 'weeksdefid', 'daysdefid', 'seminargroup'];
+  /** "… EAD" / "… Assíncrono": the EAD part of a discipline, kept as its own subject in older timetables. */
+  const EAD_SUFFIX = /\s+(EAD|Ass[ií]ncrono)\.?\s*$/i;
+
+  /** Decode the XML entities used in attribute values. */
+  function xmlDecode(value) {
+    return String(value).replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, function (m, e) {
+      const k = e.toLowerCase();
+      if (k === 'amp') return '&';
+      if (k === 'lt') return '<';
+      if (k === 'gt') return '>';
+      if (k === 'quot') return '"';
+      if (k === 'apos') return "'";
+      return String.fromCodePoint(k.charAt(1) === 'x' ? parseInt(k.slice(2), 16) : parseInt(k.slice(1), 10));
+    });
+  }
+
+  /**
+   * Parse an "aSc Timetables 2012 XML" export (one `<tag a="…"/>` element per row).
+   * Only the tables the comparison needs are read.
+   * @param {string} text
+   * @returns {{subjects:object[], classes:object[], groups:object[], teachers:object[], lessons:object[]}}
+   */
+  function parseAscXml(text) {
+    if (!/<timetable[\s>]/.test(text)) throw new Error('não parece um XML do aSc Timetables (sem <timetable>)');
+    const out = { subject: [], class: [], group: [], teacher: [], lesson: [] };
+    const re = /<(subject|class|group|teacher|lesson)\s([^>]*?)\/?>/g;
+    let m;
+    while ((m = re.exec(text))) {
+      const row = {};
+      const attr = /(?:^|\s)([A-Za-z_]+)="([^"]*)"/g;
+      let a;
+      while ((a = attr.exec(m[2]))) row[a[1]] = xmlDecode(a[2]);
+      out[m[1]].push(row);
+    }
+    if (!out.lesson.length) throw new Error('nenhuma aula (<lesson>) no XML');
+    return { subjects: out.subject, classes: out.class, groups: out.group, teachers: out.teacher, lessons: out.lesson };
+  }
+
+  /**
+   * "INF4/MCT4 - Geografia II" → {prefixes:["INF4","MCT4"], discipline:"Geografia II"};
+   * a name without a course prefix ("Reunião Docente") → prefixes [].
+   */
+  function splitSubjectName(name) {
+    const m = String(name).trim().match(/^([A-Za-z]+\d*(?:\/[A-Za-z]+\d*)*)\s*-\s*(.+)$/);
+    return m ? { prefixes: m[1].toUpperCase().split('/'), discipline: m[2].trim() } : { prefixes: [], discipline: String(name).trim() };
+  }
+
+  /** Subject key that ignores the order of joint prefixes, case, accents, punctuation and connectors. */
+  function subjectPairKey(name) {
+    const s = splitSubjectName(name);
+    return s.prefixes.slice().sort().join('/') + '|' + matchKey(s.discipline);
+  }
+
+  /** Cards of one aSc lesson: periodsperweek ÷ periodspercard, a remainder is one shorter card (5 ÷ 2 → 2+2+1). */
+  function ascLessonBlocks(lesson) {
+    const per = Number(lesson.periodspercard) || 1;
+    const week = Number(lesson.periodsperweek) || 0;
+    const n = Math.floor(week / per + 1e-9);
+    const rem = Math.round(week - n * per);
+    const blocks = [];
+    for (let i = 0; i < n; i += 1) blocks.push(per);
+    if (rem > 0) blocks.push(rem);
+    return blocks;
+  }
+
+  /** "ECA-1AN" (entire class) or "ECA-1AN/G1" of a group row, from class shorts by id. */
+  function labelOfGroup(group, classShortById) {
+    const cls = classShortById[group.classid] || '?';
+    return String(group.entireclass) === '1' || group.entireclass === true ? cls : cls + '/' + String(group.name).replace(/^Grupo\s*/i, 'G');
+  }
+
+  /**
+   * Lessons of the previous timetable as one entry per subject × groups (several lessons of the
+   * same pair are merged): {name, labels, labelKey, blocks (largest first), periods, teachers}.
+   * @param {object} x output of parseAscXml
+   */
+  function ascPairs(x) {
+    const subj = {}, subjShort = {}, cls = {}, grp = {}, tch = {};
+    x.subjects.forEach(function (s) { subj[s.id] = s.name; subjShort[s.id] = s.short || ''; });
+    x.classes.forEach(function (c) { cls[c.id] = c.short || c.name; });
+    x.groups.forEach(function (g) { grp[g.id] = g; });
+    x.teachers.forEach(function (t) { tch[t.id] = t; });
+    const byKey = {}, order = [];
+    x.lessons.forEach(function (l) {
+      const name = subj[l.subjectid];
+      if (!name) return;
+      const labels = String(l.groupids || '').split(',').filter(Boolean)
+        .map(function (id) { return grp[id] ? labelOfGroup(grp[id], cls) : '?'; }).sort();
+      const key = name + '|' + labels.join(',');
+      if (!byKey[key]) {
+        byKey[key] = { name: name, short: subjShort[l.subjectid], labels: labels, labelKey: labels.join(','), blocks: [], teachers: [], teacherRefs: [] };
+        order.push(key);
+      }
+      const p = byKey[key];
+      p.blocks = p.blocks.concat(ascLessonBlocks(l));
+      String(l.teacherids || '').split(',').filter(Boolean).forEach(function (id) {
+        const t = tch[id];
+        const n = t ? t.short || t.name : id;
+        if (p.teachers.indexOf(n) === -1) {
+          p.teachers.push(n);
+          p.teacherRefs.push({ name: t ? t.name || ((t.firstname || '') + ' ' + (t.lastname || '')).trim() : '', short: n });
+        }
+      });
+    });
+    return order.map(function (k) {
+      const p = byKey[k];
+      p.blocks.sort(function (a, b) { return b - a; });
+      p.periods = p.blocks.reduce(function (n, b) { return n + b; }, 0);
+      return p;
+    });
+  }
+
+  /** Load the previous timetable's XML and compare it right away. */
+  async function onAscFile(files) {
+    const file = files && files[0];
+    if (!file) return;
+    try {
+      const parsed = parseAscXml(await readText(file));
+      S.prevXml = { source: file.name, pairs: ascPairs(parsed), lessons: parsed.lessons.length };
+      S.prevPlan = null;
+      S.prevChoices = {};
+      S.prevAdds = {};
+      S.message = null;
+    } catch (e) {
+      S.prevXml = null;
+      S.message = { kind: 'error', text: file.name + ': ' + e.message };
+    }
+    render();
+    if (S.prevXml && S.gsh) await planPrevious();
+  }
+
+  /**
+   * What "Adicionar" would write for a previous-timetable pair that has no lesson here: the subject
+   * (an existing one, or a new one with the XML's name and short), the groups of its labels and the
+   * teachers of the XML lesson (full name, then short). Anything not exact makes the row not
+   * addable (fail closed). `ctx.shorts` (normalized short → subject key) also reserves the shorts
+   * of subjects this plan will create.
+   * @param {object} p pair from ascPairs
+   * @param {{subjectsByKey:object, shorts:object, classes:object[], groups:object[], teachers:object[]}} ctx
+   * @returns {{ok:boolean, why:string, subjectId:string|null, create:{name:string, short:string}|null,
+   *   groupIds:string[], classIds:string[], teacherIds:string[], teacherNames:string[]}}
+   */
+  function resolvePrevAdd(p, ctx) {
+    const out = { ok: false, why: '', subjectId: null, create: null, groupIds: [], classIds: [], teacherIds: [], teacherNames: [] };
+    const problems = [];
+    const key = subjectPairKey(p.name);
+    const hits = ctx.subjectsByKey[key] || [];
+    if (hits.length > 1) problems.push('mais de uma disciplina "' + p.name + '" no EduPage');
+    else if (hits.length === 1) out.subjectId = hits[0].id;
+    else {
+      const sp = splitSubjectName(p.name);
+      const short = p.short || (sp.prefixes.join('/') + '-' + subjectShort(sp.discipline));
+      const owner = ctx.shorts[normalizeText(short)];
+      if (owner && owner !== key) problems.push('a abreviatura "' + short + '" já é de outra disciplina');
+      else {
+        ctx.shorts[normalizeText(short)] = key;
+        out.create = { name: p.name, short: short };
+      }
+    }
+    p.labels.forEach(function (label) {
+      const parts = label.split('/');
+      const cls = ctx.classes.filter(function (c) { return normalizeText(c.short) === normalizeText(parts[0]); });
+      if (cls.length !== 1) { problems.push('turma ' + parts[0] + (cls.length ? ' repetida' : ' não existe')); return; }
+      const g = findGroup(cls[0], parts[1] || '', ctx.groups);
+      if (!g.group) { problems.push(g.why); return; }
+      out.groupIds.push(g.group.id);
+      if (out.classIds.indexOf(cls[0].id) === -1) out.classIds.push(cls[0].id);
+    });
+    (p.teacherRefs || []).forEach(function (ref) {
+      let t = ref.name ? matchTeacher(ref.name, '', ctx.teachers).teacher : null;
+      if (!t) {
+        const byShort = ctx.teachers.filter(function (x) { return normalizeText(x.short) === normalizeText(ref.short); });
+        t = byShort.length === 1 ? byShort[0] : null;
+      }
+      if (!t) problems.push('professor "' + (ref.name || ref.short) + '" não encontrado');
+      else if (out.teacherIds.indexOf(t.id) === -1) { out.teacherIds.push(t.id); out.teacherNames.push(t.short || t.name); }
+    });
+    if (!p.blocks.length || p.blocks.some(function (b) { return b > MAX_DURATION; })) problems.push('blocos ' + blocksLabel(p.blocks) + ' inválidos');
+    out.ok = !problems.length;
+    out.why = problems.join('; ');
+    return out;
+  }
+
+  /**
+   * Compare the previous timetable with the lessons of the open document (read-only).
+   * Subjects match by subjectPairKey (unique hit only); groups by their labels. Only pairs with the
+   * same subject, the same groups and the same number of periods can switch to the old blocks.
+   */
+  async function planPrevious() {
+    if (!S.prevXml) return;
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Lendo as aulas deste horário…' };
+    render();
+    try {
+      const t = await fetchTables({
+        globals: ['tt_name'],
+        subjects: ['id', 'name', 'short'],
+        classes: ['id', 'name', 'short'],
+        groups: ['id', 'name', 'classid', 'entireclass'],
+        teachers: ['id', 'short', 'name', 'firstname', 'lastname'],
+        lessons: PREV_LESSON_FIELDS,
+        cards: ['id', 'lessonid', 'period']
+      });
+      if (t.globals && t.globals[0]) S.docName = t.globals[0].tt_name || S.docName;
+      ensurePrevBackups();
+      // Every subject (also those without lessons) and its short, for "Adicionar".
+      const addCtx = { subjectsByKey: {}, shorts: {}, classes: t.classes || [], groups: t.groups || [], teachers: t.teachers || [] };
+      (t.subjects || []).forEach(function (s) {
+        const k = subjectPairKey(s.name);
+        (addCtx.subjectsByKey[k] = addCtx.subjectsByKey[k] || []).push(s);
+        if (s.short) addCtx.shorts[normalizeText(s.short)] = k;
+      });
+      const subjById = {}, clsShort = {}, grpById = {}, placed = {};
+      (t.subjects || []).forEach(function (s) { subjById[s.id] = s; });
+      (t.classes || []).forEach(function (c) { clsShort[c.id] = c.short || c.name; });
+      (t.groups || []).forEach(function (g) { grpById[g.id] = g; });
+      (t.cards || []).forEach(function (c) { if (c.period !== '' && c.period != null) placed[c.lessonid] = true; });
+
+      // Current lessons per subject × groups.
+      const cur = {}, curOrder = [], bySubjectKey = {}, pairsOfSubject = {};
+      (t.lessons || []).forEach(function (l) {
+        const s = subjById[l.subjectid];
+        if (!s) return;
+        const labels = (l.groupids || []).map(function (id) { return grpById[id] ? labelOfGroup(grpById[id], clsShort) : '?'; }).sort();
+        const key = s.id + '|' + labels.join(',');
+        if (!cur[key]) {
+          cur[key] = { key: key, subject: s, labels: labels, lessons: [] };
+          curOrder.push(key);
+          (pairsOfSubject[s.id] = pairsOfSubject[s.id] || []).push(cur[key]);
+          const sk = subjectPairKey(s.name);
+          bySubjectKey[sk] = bySubjectKey[sk] || [];
+          if (bySubjectKey[sk].indexOf(s) === -1) bySubjectKey[sk].push(s);
+        }
+        cur[key].lessons.push(l);
+      });
+      curOrder.forEach(function (k) { cur[k].blocks = lessonsBlocks(cur[k].lessons); });
+
+      const plan = { total: S.prevXml.pairs.length, same: 0, blocks: [], load: [], names: [], turmas: [], absent: [], ead: [], other: [], fresh: [] };
+      S.prevXml.pairs.forEach(function (p) {
+        const sp = splitSubjectName(p.name);
+        const base = { xml: p.name, labels: p.labels, oldBlocks: p.blocks, periods: p.periods, teachers: p.teachers };
+        if (!sp.prefixes.length || !p.labels.length) { plan.other.push(base); return; }
+        if (EAD_SUFFIX.test(sp.discipline)) {
+          const main = bySubjectKey[subjectPairKey(p.name.replace(EAD_SUFFIX, ''))];
+          plan.ead.push(Object.assign(base, { cur: main && main.length === 1 ? main[0].name : '' }));
+          return;
+        }
+        const hits = bySubjectKey[subjectPairKey(p.name)] || [];
+        if (hits.length > 1) { plan.absent.push(Object.assign(base, { why: 'mais de uma disciplina com esse nome: ' + hits.map(function (s) { return s.name; }).join(', ') })); return; }
+        if (!hits.length) {
+          // A joint subject that became one subject per course ("INF4/MCT4 - X" → "INF4 - X" + "MCT4 - X").
+          if (sp.prefixes.length > 1) {
+            const parts = sp.prefixes.map(function (px) { return bySubjectKey[px + '|' + matchKey(sp.discipline)] || []; });
+            if (parts.every(function (h) { return h.length === 1; })) {
+              parts.forEach(function (h) {
+                (pairsOfSubject[h[0].id] || []).forEach(function (c) {
+                  if (c.labels.every(function (x) { return p.labels.indexOf(x) !== -1; })) c.matched = true;
+                });
+              });
+              plan.names.push(Object.assign(base, { kind: 'conjunta separada', cur: parts.map(function (h) { return h[0].name; }).join(' + ') }));
+              return;
+            }
+          }
+          // Similar name with the same prefixes: a suggestion only, never switched.
+          const want = matchKey(sp.discipline);
+          const pre = sp.prefixes.slice().sort().join('/');
+          let best = null, score = 0;
+          Object.keys(bySubjectKey).forEach(function (k) {
+            if (k.split('|')[0] !== pre || bySubjectKey[k].length !== 1) return;
+            const sc = similarity(want, k.split('|')[1]);
+            if (sc > score) { score = sc; best = bySubjectKey[k][0]; }
+          });
+          if (best && score >= 0.8) {
+            if (cur[best.id + '|' + p.labelKey]) cur[best.id + '|' + p.labelKey].matched = true;
+            plan.names.push(Object.assign(base, { kind: 'nome parecido (não casado)', cur: best.name }));
+            return;
+          }
+          const add = resolvePrevAdd(p, addCtx);
+          plan.absent.push(Object.assign(base, { addKey: p.name + '|' + p.labelKey, add: add,
+            why: add.subjectId ? 'disciplina existe, sem aula' : 'disciplina não existe neste horário' }));
+          return;
+        }
+        const s = hits[0];
+        if (s.name !== p.name) {
+          const sameOrder = splitSubjectName(s.name).prefixes.join('/') === sp.prefixes.join('/');
+          plan.names.push(Object.assign({}, base, { kind: sameOrder ? 'grafia' : 'ordem da conjunta', cur: s.name }));
+        }
+        const c = cur[s.id + '|' + p.labelKey];
+        if (!c) {
+          (pairsOfSubject[s.id] || []).forEach(function (x) { x.inTurmas = true; });
+          plan.turmas.push(Object.assign(base, { cur: s.name, curLabels: (pairsOfSubject[s.id] || []).map(function (x) { return x.labels.join(' + '); }) }));
+          return;
+        }
+        c.matched = true;
+        const curPeriods = c.blocks.reduce(function (n, b) { return n + b; }, 0);
+        if (curPeriods !== p.periods) {
+          plan.load.push(Object.assign(base, { key: c.key, cur: s.name, subjectId: s.id, curBlocks: c.blocks, curPeriods: curPeriods, lessons: c.lessons,
+            placed: c.lessons.some(function (l) { return placed[l.id]; }),
+            mixed: isMixed(c.lessons) }));
+        } else if (blocksLabel(c.blocks) !== blocksLabel(p.blocks)) {
+          plan.blocks.push(Object.assign(base, { key: c.key, cur: s.name, subjectId: s.id, curBlocks: c.blocks, lessons: c.lessons,
+            placed: c.lessons.some(function (l) { return placed[l.id]; }),
+            mixed: isMixed(c.lessons) }));
+        } else {
+          plan.same += 1;
+        }
+      });
+      curOrder.forEach(function (k) {
+        const c = cur[k];
+        if (!c.matched && !c.inTurmas && c.labels.length) plan.fresh.push({ cur: c.subject.name, labels: c.labels, curBlocks: c.blocks });
+      });
+      // Drop choices of pairs that are no longer different.
+      const keys = plan.blocks.concat(plan.load).map(function (r) { return r.key; });
+      Object.keys(S.prevChoices).forEach(function (k) { if (keys.indexOf(k) === -1) delete S.prevChoices[k]; });
+      const addKeys = plan.absent.filter(function (r) { return r.add && r.add.ok; }).map(function (r) { return r.addKey; });
+      Object.keys(S.prevAdds).forEach(function (k) { if (addKeys.indexOf(k) === -1) delete S.prevAdds[k]; });
+      S.prevPlan = plan;
+      S.message = null;
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao comparar com o horário anterior: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /**
+   * Undo records of the switches made in this document, newest last. Saved in localStorage per
+   * timetable name after every chunk, so a page reload (e.g. after "documento fechado") keeps them.
+   */
+  function prevBackupsKey() { return 'edu-tools-prev-backups-' + (S.docName || S.ttgpid); }
+
+  /** Load the undo records once the timetable name is known (never throws). */
+  function ensurePrevBackups() {
+    const key = prevBackupsKey();
+    if (S.prevBackupsKey === key) return;
+    S.prevBackupsKey = key;
+    S.prevBackups = readStoredBackups(key).records;
+  }
+
+  /** Stored undo records `{records, dropped}`. Never throws. */
+  function readStoredBackups(key) {
+    try {
+      const v = JSON.parse(localStorage.getItem(key) || 'null');
+      if (v && Array.isArray(v.records)) return { records: v.records, dropped: Array.isArray(v.dropped) ? v.dropped : [] };
+    } catch (e) { /* ignore */ }
+    return { records: [], dropped: [] };
+  }
+
+  /**
+   * Persist the undo records, merged with what another tab of the same timetable saved meanwhile:
+   * records are identified by `id`, the copy with the higher `rev` wins (`changed` records get
+   * `rev + 1` first), dropped ids are stored too so an undone record never comes back. Never throws:
+   * sets and returns `S.prevSaveOk`, so messages never promise a saved undo that is not there.
+   * @param {...object} changed records modified by the caller
+   * @returns {boolean}
+   */
+  function savePrevBackups() {
+    Array.prototype.forEach.call(arguments, function (b) { if (b) b.rev = (b.rev || 0) + 1; });
+    try {
+      const key = prevBackupsKey();
+      const stored = readStoredBackups(key);
+      stored.dropped.forEach(function (id) { S.prevBackupsDropped[id] = true; });
+      const byId = {};
+      stored.records.concat(S.prevBackups).forEach(function (b) {
+        if (!b || !b.id || S.prevBackupsDropped[b.id]) return;
+        const cur = byId[b.id];
+        if (!cur || (b.rev || 0) > (cur.rev || 0) || (cur !== b && S.prevBackups.indexOf(b) !== -1 && (b.rev || 0) === (cur.rev || 0))) byId[b.id] = b;
+      });
+      S.prevBackups = Object.keys(byId).map(function (id) { return byId[id]; })
+        .sort(function (a, b) { return a.at < b.at ? -1 : a.at > b.at ? 1 : 0; });
+      const dropped = Object.keys(S.prevBackupsDropped).slice(-200);
+      if (S.prevBackups.length || dropped.length) localStorage.setItem(key, JSON.stringify({ records: S.prevBackups, dropped: dropped }));
+      else localStorage.removeItem(key);
+      S.prevSaveOk = true;
+    } catch (e) {
+      S.prevSaveOk = false;
+    }
+    return S.prevSaveOk;
+  }
+
+  /** A switch that did not end verified (in any tab) blocks new switches until it is undone or discarded. */
+  function prevFailed() { return S.prevBackups.filter(function (b) { return b.failed; })[0] || null; }
+
+  /** Remove an undo record (after a verified undo, or discarded by the operator) and persist. */
+  function dropPrevBackup(b) {
+    S.prevBackupsDropped[b.id] = true;
+    S.prevBackups = S.prevBackups.filter(function (x) { return x !== b; });
+    return savePrevBackups();
+  }
+
+  /**
+   * After undoing a switch, older records of the same pairs must point at the re-added lessons'
+   * new ids (undo re-adds a removed lesson with a new id).
+   * @param {{from:string, id:string}[]} restored
+   */
+  function remapOlderBackups(restored) {
+    const changed = [];
+    restored.forEach(function (m) {
+      S.prevBackups.forEach(function (r) {
+        const before = JSON.stringify(r.items);
+        r.items.forEach(function (it) {
+          it.added = it.added.map(function (x) { return x === m.from ? m.id : x; });
+          it.restored.forEach(function (x) { if (x.id === m.from) x.id = m.id; });
+          const original = it.before.some(function (l) { return l.id === m.from; });
+          if (original && it.removed.indexOf(m.from) === -1 && !it.restored.some(function (x) { return x.from === m.from; })) {
+            it.restored.push({ from: m.from, id: m.id });
+          }
+        });
+        if (JSON.stringify(r.items) !== before && changed.indexOf(r) === -1) changed.push(r);
+      });
+    });
+    return changed;
+  }
+
+  /** Confirmed: forget the newest undo record (lessons stay as they are; the downloaded backup remains). */
+  function discardPrevBackup(confirmedId) {
+    savePrevBackups(); // act on the newest copy saved by any tab
+    if (!confirmedRecordIsNewest(confirmedId)) return null;
+    const b = prevLast();
+    S.audit.push({ at: new Date().toISOString(), action: 'discard-undo-record', ttgpid: S.ttgpid, doc: S.docName, record: b });
+    const saved = dropPrevBackup(b);
+    S.message = { kind: saved ? 'ok' : 'error', text: 'Registro de desfazer de ' + b.at + ' descartado; as aulas ficam como estão.' +
+      (saved ? '' : ' Atenção: não consegui gravar isso neste navegador.') };
+    return render();
+  }
+
+  /**
+   * After merging other tabs' records: is the newest record still the one the operator confirmed?
+   * Sets an explanatory message when not (already undone elsewhere, or a newer switch exists).
+   * @param {string} [confirmedId] record id stored with the confirmation
+   */
+  function confirmedRecordIsNewest(confirmedId) {
+    const b = prevLast();
+    if (b && (!confirmedId || b.id === confirmedId)) return true;
+    S.message = { kind: 'error', text: b ? 'A lista de trocas mudou (outra aba): a mais recente agora é a de ' + b.at + '. Nada foi feito; confirme de novo.'
+      : 'Nada a fazer: o registro já foi desfeito ou descartado (em outra aba).' };
+    render();
+    return false;
+  }
+
+  /** Newest undo record, or null. */
+  function prevLast() { return S.prevBackups[S.prevBackups.length - 1] || null; }
+
+  /**
+   * Pairs the operator chose to switch to the previous timetable — "Blocos diferentes" and "Carga
+   * diferente" (old load and blocks) — never pairs with placed cards or mixed lessons.
+   */
+  function prevToSwitch() {
+    if (!S.prevPlan) return [];
+    return S.prevPlan.blocks.concat(S.prevPlan.load).filter(function (r) { return S.prevChoices[r.key] === 'old' && !r.placed && !r.mixed; });
+  }
+
+  /**
+   * Fields that must be equal on every lesson of a pair before it can be re-blocked (a switch
+   * reuses and copies lessons, so it must not merge lessons of different teachers, rooms or terms).
+   */
+  function lessonSignature(l) {
+    const ids = function (x) { return (x || []).slice().sort().join(','); };
+    return JSON.stringify([ids(l.teacherids), ids(l.classids), ids(l.groupids), l.metaclassroomidss || [],
+      l.termsdefid, l.weeksdefid, l.daysdefid, l.seminargroup || null]);
+  }
+
+  /**
+   * Write steps that turn a pair's current lessons into the old blocks. Lessons are reused largest
+   * first (`update` durationperiods/count), missing sizes are added as copies of the first lesson,
+   * surplus lessons are removed.
+   * @returns {{updates:object[], adds:object[], removes:string[]}}
+   */
+  function reblockSteps(lessons, blocks) {
+    const cur = lessons.slice().sort(function (a, b) { return b.durationperiods - a.durationperiods; });
+    const want = blockLessons(blocks);
+    const steps = { updates: [], adds: [], removes: [] };
+    for (let i = 0; i < Math.max(cur.length, want.length); i += 1) {
+      const l = cur[i], w = want[i];
+      if (l && w) {
+        if (l.durationperiods !== w.duration || l.count !== w.count) steps.updates.push({ id: l.id, durationperiods: w.duration, count: w.count });
+      } else if (w) {
+        const src = cur[0];
+        steps.adds.push({ row: { subjectid: src.subjectid, teacherids: src.teacherids || [], classids: src.classids || [], groupids: src.groupids || [],
+          metaclassroomidss: src.metaclassroomidss || [], count: w.count, durationperiods: w.duration } });
+      } else {
+        steps.removes.push(l.id);
+      }
+    }
+    return steps;
+  }
+
+  /**
+   * Send the steps of several pairs (updates, then adds, then removes, in chunks). `log.added(i, id,
+   * from)` and `log.removed(i, id)` run as soon as each chunk succeeds, so a failure part-way still
+   * leaves an exact record of what was created or deleted (undo depends on it).
+   */
+  async function sendReblock(stepsList, log) {
+    const updates = [], adds = [], removes = [];
+    stepsList.forEach(function (st, i) {
+      st.updates.forEach(function (u) { updates.push(u); });
+      st.adds.forEach(function (a) { adds.push({ i: i, row: a.row, from: a.from }); });
+      st.removes.forEach(function (id) { removes.push({ i: i, id: id }); });
+    });
+    for (let i = 0; i < updates.length; i += CHUNK) {
+      await send({ op: 'update', data: { table: 'lessons', rows: updates.slice(i, i + CHUNK) } });
+    }
+    for (let i = 0; i < adds.length; i += CHUNK) {
+      const chunk = adds.slice(i, i + CHUNK);
+      const json = await send({ op: 'add', data: { table: 'lessons', rows: chunk.map(function (a) { return a.row; }) } });
+      const ids = (json.r && json.r.data) || [];
+      chunk.forEach(function (a, k) { if (ids[k]) log.added(a.i, ids[k], a.from); });
+      // More ids than rows: the server created lessons we cannot attribute to a pair. Record them
+      // (undo removes them) and stop (the length check below throws).
+      ids.slice(chunk.length).forEach(function (id) { log.extra(id); });
+      if (ids.length !== chunk.length) throw new Error('o EduPage devolveu ' + ids.length + ' id(s) para ' + chunk.length + ' aula(s)');
+    }
+    for (let i = 0; i < removes.length; i += CHUNK) {
+      const chunk = removes.slice(i, i + CHUNK);
+      await send({ op: 'remove', data: { table: 'lessons', ids: chunk.map(function (r) { return r.id; }) } });
+      chunk.forEach(function (r) { log.removed(r.i, r.id); });
+    }
+  }
+
+  /**
+   * Re-read every lesson of each pair (same subject and the same groups — not only the ids we
+   * expect, so stray lessons are seen) with its blocks, card counts and placed cards.
+   * @param {{subjectid:string, groupids:string[]}[]} pairs
+   */
+  async function readPairs(pairs) {
+    const now = await fetchTables({ lessons: PREV_LESSON_FIELDS, cards: ['id', 'lessonid', 'period'] });
+    const cardsOf = {}, placed = {};
+    (now.cards || []).forEach(function (c) {
+      cardsOf[c.lessonid] = (cardsOf[c.lessonid] || 0) + 1;
+      if (c.period !== '' && c.period != null) placed[c.lessonid] = true;
+    });
+    const gk = function (ids) { return (ids || []).slice().sort().join(','); };
+    const out = pairs.map(function (p) {
+      const rows = (now.lessons || []).filter(function (l) { return l.subjectid === p.subjectid && gk(l.groupids) === gk(p.groupids); });
+      return { rows: rows, blocks: lessonsBlocks(rows), cardsOk: rows.every(function (l) { return cardsOf[l.id] === l.count; }),
+        placed: rows.some(function (l) { return placed[l.id]; }) };
+    });
+    out.allIds = (now.lessons || []).map(function (l) { return l.id; });
+    out.placedIds = Object.keys(placed);
+    return out;
+  }
+
+  /** Do the lessons of a pair differ in teachers, classes, groups, rooms or term/week/day fields? */
+  function isMixed(rows) {
+    return rows.some(function (l) { return lessonSignature(l) !== lessonSignature(rows[0]); });
+  }
+
+  /** Keep the write's message, but never hide a failed re-plan (S.message holds planPrevious's error). */
+  function withReplanError(msg) {
+    const re = S.message && S.message.kind === 'error' ? S.message.text : null;
+    if (!re) return msg;
+    return { kind: 'error', text: (msg ? msg.text + ' ' : '') + 'Releitura falhou: ' + re };
+  }
+
+  /** Same lessons (ids, sizes and counts) as when the plan was made? */
+  function sameLessons(rows, planned) {
+    const sig = function (list) { return list.map(function (l) { return l.id + ':' + l.durationperiods + 'x' + l.count; }).sort().join(' '); };
+    return sig(rows) === sig(planned);
+  }
+
+  /**
+   * Confirmed: switch the chosen pairs to the previous timetable's blocks. Re-reads the pairs and
+   * stops if anything changed since "Comparar" → backup download → update/add/remove (progress
+   * recorded per chunk) → re-read whole pairs and verify blocks, cards and term/week/day fields →
+   * audit with before/after rows → re-plan.
+   */
+  function applyPrevBlocks() {
+    return applyReblock(prevToSwitch().map(function (r) {
+      return { cur: r.cur, subjectId: r.subjectId, lessons: r.lessons, labels: r.labels, target: r.oldBlocks };
+    }), { action: 'lesson-blocks-from-previous', source: S.prevXml.source, done: function () { S.prevChoices = {}; },
+      okText: ' aula(s) com os blocos/carga do horário anterior, conferidas relendo do EduPage.' });
+  }
+
+  /**
+   * Confirmed: re-block existing lessons (one entry per subject × groups) to `target` blocks.
+   * Re-reads the pairs and stops if anything changed since the plan → backup download →
+   * update/add/remove (progress recorded per chunk, in the undo stack "Desfazer trocas") → re-read
+   * whole pairs and verify blocks, cards and every field → audit with before/after rows → re-plan.
+   * @param {{cur:string, subjectId:string, lessons:object[], labels:string[], target:number[]}[]} items
+   * @param {{action:string, source:string, okText:string, done:function()}} opts
+   */
+  async function applyReblock(items, opts) {
+    savePrevBackups(); // merge records another tab saved meanwhile (a failed switch there blocks here too)
+    if (prevFailed()) {
+      S.message = { kind: 'error', text: 'Uma troca não terminou conferida. Use "Desfazer trocas" antes de trocar de novo.' };
+      return render();
+    }
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Conferindo e trocando os blocos de ' + items.length + ' aula(s)…' };
+    render();
+    let msg = null;
+    try {
+      const pairOf = function (r) { return { subjectid: r.subjectId, groupids: r.lessons[0].groupids || [] }; };
+      const fresh = await readPairs(items.map(pairOf));
+      const stale = items.filter(function (r, i) {
+        return fresh[i].placed || !sameLessons(fresh[i].rows, r.lessons) || isMixed(fresh[i].rows);
+      });
+      if (stale.length) {
+        msg = { kind: 'error', text: 'Nada foi gravado: o horário mudou desde a comparação (' +
+          stale.map(function (r) { return r.cur + ' ' + r.labels.join('+'); }).join(', ') + '). Compare de novo.' };
+        return;
+      }
+      const at = new Date().toISOString();
+      const backup = { id: at + '-' + Math.random().toString(36).slice(2, 8), at: at, ttgpid: S.ttgpid, doc: S.docName,
+        source: opts.source, failed: true, orphans: [],
+        items: items.map(function (r, i) {
+          return { subject: r.cur, subjectid: r.subjectId, groupids: pairOf(r).groupids, groups: r.labels, before: fresh[i].rows,
+            beforeBlocks: blocksLabel(fresh[i].blocks), target: blocksLabel(r.target), added: [], removed: [], restored: [] };
+        }) };
+      downloadJson('audit-lesson-blocks-before-' + fileStamp() + '.json', backup);
+      S.prevBackups.push(backup);
+      savePrevBackups(backup);
+      await sendReblock(items.map(function (r, i) { return reblockSteps(fresh[i].rows, r.target); }), {
+        added: function (i, id) { backup.items[i].added.push(id); savePrevBackups(backup); },
+        removed: function (i, id) { backup.items[i].removed.push(id); savePrevBackups(backup); },
+        extra: function (id) { backup.orphans.push(id); savePrevBackups(backup); }
+      });
+      const check = await readPairs(backup.items);
+      const failed = [];
+      backup.items.forEach(function (it, i) {
+        // Every lesson of the pair (updated or added) keeps the source's teachers, rooms, terms….
+        const src = lessonSignature(it.before[0]);
+        const sameFields = check[i].rows.every(function (l) { return lessonSignature(l) === src; });
+        const ok = check[i].cardsOk && sameFields && blocksLabel(check[i].blocks) === it.target;
+        if (!ok) failed.push(it.subject + ' (' + it.groups.join(', ') + ')');
+        S.audit.push({ at: new Date().toISOString(), action: opts.action, ttgpid: S.ttgpid, doc: S.docName,
+          source: backup.source, subject: it.subject, groups: it.groups, before: it.before, after: check[i].rows,
+          added: it.added, removed: it.removed, beforeBlocks: it.beforeBlocks, afterBlocks: blocksLabel(check[i].blocks),
+          target: it.target, verifyOk: ok });
+      });
+      backup.failed = failed.length > 0;
+      savePrevBackups(backup);
+      msg = failed.length
+        ? { kind: 'error', text: 'Trocado, mas a conferência falhou para: ' + failed.join(', ') + '. Use "Desfazer trocas".' }
+        : { kind: 'ok', text: 'Pronto: ' + items.length + opts.okText };
+    } catch (e) {
+      const pending = !!prevFailed();
+      msg = { kind: 'error', text: 'Parou com erro: ' + e.message.replace(/\.$/, '') + '. ' +
+        (!pending ? '' : S.prevSaveOk
+          ? 'O desfazer fica salvo neste navegador: depois de recarregar, use "Desfazer trocas" em Aulas → Horário anterior.'
+          : 'Atenção: não consegui salvar o desfazer neste navegador — NÃO recarregue; use "Desfazer trocas" agora (o backup baixado tem o estado de antes).') };
+    } finally {
+      if (msg && msg.kind === 'ok') opts.done();
+      S.busy = false;
+      await replanAfterWrite();
+      S.message = withReplanError(msg);
+      render();
+    }
+  }
+
+  /**
+   * Re-plan the tabs that show lessons after a write (Horário anterior and Criar aulas, when
+   * loaded). Leaves the first re-plan error in S.message (see withReplanError).
+   */
+  async function replanAfterWrite() {
+    let err = null;
+    if (S.prevXml) { await planPrevious(); if (S.message && S.message.kind === 'error') err = S.message; }
+    if (S.lessonPlan) { await planLessons(); if (!err && S.message && S.message.kind === 'error') err = S.message; }
+    S.message = err;
+  }
+
+  /** Pairs of "Não estão neste horário" the operator chose to add (only rows that resolved exactly). */
+  function prevToAdd() {
+    if (!S.prevPlan) return [];
+    return S.prevPlan.absent.filter(function (r) { return S.prevAdds[r.addKey] && r.add && r.add.ok; });
+  }
+
+  /**
+   * Confirmed: add the chosen pairs of the previous timetable that have no lesson here, with the
+   * old blocks, the XML's teachers and no room. Re-reads and stops if anything changed since
+   * "Comparar" → backup download → create missing subjects (no weekly distribution, as in
+   * Disciplinas) → add lessons (progress recorded per chunk, in the same undo stack as the
+   * switches) → re-read and verify → audit → re-plan.
+   */
+  async function applyPrevAdds() {
+    savePrevBackups(); // merge records another tab saved meanwhile
+    if (prevFailed()) {
+      S.message = { kind: 'error', text: 'Uma troca não terminou conferida. Use "Desfazer trocas" antes de gravar de novo.' };
+      return render();
+    }
+    const items = prevToAdd();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Conferindo e adicionando ' + items.length + ' aula(s) do horário anterior…' };
+    render();
+    let msg = null;
+    try {
+      const now = await fetchTables({ subjects: ['id', 'name', 'short'], groups: ['id'], teachers: ['id'], lessons: ['id', 'subjectid'] });
+      const has = function (rows, id) { return (rows || []).some(function (x) { return x.id === id; }); };
+      const stale = items.filter(function (r) {
+        const a = r.add;
+        if (a.subjectId) {
+          if (!has(now.subjects, a.subjectId) || (now.lessons || []).some(function (l) { return l.subjectid === a.subjectId; })) return true;
+        } else if ((now.subjects || []).some(function (x) {
+          return subjectPairKey(x.name) === subjectPairKey(a.create.name) || normalizeText(x.short) === normalizeText(a.create.short);
+        })) return true;
+        return !a.groupIds.every(function (id) { return has(now.groups, id); }) || !a.teacherIds.every(function (id) { return has(now.teachers, id); });
+      });
+      if (stale.length) {
+        msg = { kind: 'error', text: 'Nada foi gravado: o horário mudou desde a comparação (' +
+          stale.map(function (r) { return r.xml + ' ' + r.labels.join('+'); }).join(', ') + '). Compare de novo.' };
+        return;
+      }
+      const at = new Date().toISOString();
+      const backup = { id: at + '-' + Math.random().toString(36).slice(2, 8), at: at, ttgpid: S.ttgpid, doc: S.docName,
+        source: S.prevXml.source, kind: 'add', failed: true, orphans: [], createdSubjects: [],
+        items: items.map(function (r) {
+          return { subject: r.xml, subjectid: r.add.subjectId, groupids: r.add.groupIds.slice(), groups: r.labels, teachers: r.add.teacherNames,
+            before: [], beforeBlocks: '', target: blocksLabel(r.oldBlocks), added: [], removed: [], restored: [] };
+        }) };
+      downloadJson('audit-lessons-from-previous-before-' + fileStamp() + '.json', backup);
+      S.prevBackups.push(backup);
+      savePrevBackups(backup);
+
+      // Missing subjects, one per name (two groups of one new subject share it).
+      const creates = [];
+      items.forEach(function (r, i) {
+        if (r.add.subjectId) return;
+        let c = creates.filter(function (x) { return x.name === r.add.create.name; })[0];
+        if (!c) { c = { name: r.add.create.name, short: r.add.create.short, items: [] }; creates.push(c); }
+        c.items.push(i);
+      });
+      for (let i = 0; i < creates.length; i += CHUNK) {
+        const chunk = creates.slice(i, i + CHUNK);
+        const json = await send({ op: 'add', data: { table: 'subjects', rows: chunk.map(function (c) { return { name: c.name, short: c.short }; }) } });
+        const ids = (json.r && json.r.data) || [];
+        chunk.forEach(function (c, k) {
+          if (!ids[k]) return;
+          backup.createdSubjects.push({ id: ids[k], name: c.name, short: c.short });
+          c.items.forEach(function (j) { backup.items[j].subjectid = ids[k]; });
+        });
+        savePrevBackups(backup);
+        if (ids.length !== chunk.length) throw new Error('o EduPage devolveu ' + ids.length + ' id(s) para ' + chunk.length + ' disciplina(s)');
+        await send({ op: 'update', data: { table: 'subjects', rows: ids.map(function (id) {
+          return { id: id, constraints: { distributionlevel: SUBJECT_DISTRIBUTION } };
+        }) } });
+      }
+
+      await sendReblock(items.map(function (r, i) {
+        const a = r.add;
+        return { updates: [], removes: [], adds: blockLessons(r.oldBlocks).map(function (w) {
+          return { row: { subjectid: backup.items[i].subjectid, teacherids: a.teacherIds, classids: a.classIds, groupids: a.groupIds,
+            metaclassroomidss: [], count: w.count, durationperiods: w.duration } };
+        }) };
+      }), {
+        added: function (i, id) { backup.items[i].added.push(id); savePrevBackups(backup); },
+        removed: function () { /* adds only */ },
+        extra: function (id) { backup.orphans.push(id); savePrevBackups(backup); }
+      });
+
+      const check = await readPairs(backup.items);
+      const subjNow = (await fetchTables({ subjects: ['id', 'name', 'short', 'constraints'] })).subjects || [];
+      const same = function (a, b) { return (a || []).slice().sort().join(',') === (b || []).slice().sort().join(','); };
+      const failed = [];
+      backup.items.forEach(function (it, i) {
+        const a = items[i].add;
+        const made = backup.createdSubjects.filter(function (c) { return c.id === it.subjectid; })[0];
+        const srow = subjNow.filter(function (x) { return x.id === it.subjectid; })[0];
+        const subjectOk = made ? !!srow && srow.name === made.name && srow.short === made.short &&
+          !!srow.constraints && srow.constraints.distributionlevel === SUBJECT_DISTRIBUTION : !!srow;
+        const rowsOk = check[i].rows.every(function (l) {
+          return same(l.teacherids, a.teacherIds) && same(l.classids, a.classIds) && same(l.groupids, a.groupIds) &&
+            JSON.stringify(l.metaclassroomidss || []) === '[]';
+        });
+        const ok = subjectOk && rowsOk && check[i].cardsOk && !isMixed(check[i].rows) && blocksLabel(check[i].blocks) === it.target;
+        if (!ok) failed.push(it.subject + ' (' + it.groups.join(', ') + ')');
+        S.audit.push({ at: new Date().toISOString(), action: 'lesson-from-previous', ttgpid: S.ttgpid, doc: S.docName, source: backup.source,
+          subject: it.subject, subjectId: it.subjectid, createdSubject: made || null, groups: it.groups, teachers: it.teachers,
+          before: [], after: check[i].rows, added: it.added, target: it.target, afterBlocks: blocksLabel(check[i].blocks), verifyOk: ok });
+      });
+      backup.failed = failed.length > 0;
+      savePrevBackups(backup);
+      msg = failed.length
+        ? { kind: 'error', text: 'Adicionado, mas a conferência falhou para: ' + failed.join(', ') + '. Use "Desfazer trocas".' }
+        : { kind: 'ok', text: 'Pronto: ' + items.length + ' aula(s) do horário anterior adicionada(s)' +
+          (backup.createdSubjects.length ? ' (' + backup.createdSubjects.length + ' disciplina(s) criada(s))' : '') +
+          ', sem sala, conferidas relendo do EduPage.' };
+    } catch (e) {
+      const pending = !!prevFailed();
+      msg = { kind: 'error', text: 'Parou com erro: ' + e.message.replace(/\.$/, '') + '. ' +
+        (!pending ? '' : S.prevSaveOk
+          ? 'O desfazer fica salvo neste navegador: depois de recarregar, use "Desfazer trocas" em Aulas → Horário anterior.'
+          : 'Atenção: não consegui salvar o desfazer neste navegador — NÃO recarregue; use "Desfazer trocas" agora (o backup baixado tem o estado de antes).') };
+    } finally {
+      if (msg && msg.kind === 'ok') S.prevAdds = {};
+      S.busy = false;
+      await replanAfterWrite();
+      S.message = withReplanError(msg);
+      render();
+    }
+  }
+
+  /**
+   * After an add's lessons were removed by undo: remove the subjects it created, unless another
+   * lesson uses them now (those stay). Verified by re-read; the record is cleared only then.
+   * @returns {Promise<object[]>} created subjects kept because they are in use
+   */
+  async function removeCreatedSubjects(b) {
+    const now = await fetchTables({ subjects: ['id'], lessons: ['id', 'subjectid'] });
+    const exists = function (id) { return (now.subjects || []).some(function (x) { return x.id === id; }); };
+    const used = function (id) { return (now.lessons || []).some(function (l) { return l.subjectid === id; }); };
+    const toRemove = b.createdSubjects.filter(function (c) { return exists(c.id) && !used(c.id); });
+    const kept = b.createdSubjects.filter(function (c) { return exists(c.id) && used(c.id); });
+    if (toRemove.length) await send({ op: 'remove', data: { table: 'subjects', ids: toRemove.map(function (c) { return c.id; }) } });
+    const after = (await fetchTables({ subjects: ['id'] })).subjects || [];
+    const left = toRemove.filter(function (c) { return after.some(function (x) { return x.id === c.id; }); });
+    S.audit.push({ at: new Date().toISOString(), action: 'undo-subjects-from-previous', ttgpid: S.ttgpid, doc: S.docName,
+      removed: toRemove, kept: kept, verifyOk: !left.length });
+    if (left.length) throw new Error('disciplina(s) ainda no EduPage: ' + left.map(function (c) { return c.name; }).join(', '));
+    b.createdSubjects = [];
+    savePrevBackups(b);
+    return kept;
+  }
+
+  /**
+   * Confirmed: restore the lessons of the last switch. Idempotent: built from the backup's progress
+   * record (added ids still to remove, removed lessons still to re-add, restored id mapping), which
+   * is updated per chunk, so a retry after a failure never duplicates lessons.
+   */
+  async function undoPrevBlocks(confirmedId) {
+    savePrevBackups(); // another tab may hold newer progress of this record
+    if (!confirmedRecordIsNewest(confirmedId)) return;
+    const b = prevLast();
+    S.busy = true;
+    S.message = { kind: 'info', text: 'Desfazendo…' };
+    render();
+    let msg = null;
+    try {
+      // Fail closed if the pairs changed since the switch (a placed card, or lessons not left by it).
+      const expected = function (it) {
+        return it.before.map(function (l) {
+          const r = it.restored.filter(function (x) { return x.from === l.id; })[0];
+          return r ? r.id : (it.removed.indexOf(l.id) === -1 ? l.id : null);
+        }).filter(Boolean).concat(it.added).sort().join(',');
+      };
+      const fresh = await readPairs(b.items);
+      // Lessons the server created beyond the reported ids (any subject): remove those still there.
+      const orphansBefore = (b.orphans || []).slice();
+      const orphans = orphansBefore.filter(function (id) { return fresh.allIds.indexOf(id) !== -1; });
+      const changed = b.items.filter(function (it, i) {
+        const ids = fresh[i].rows.map(function (l) { return l.id; }).filter(function (id) { return orphans.indexOf(id) === -1; });
+        return fresh[i].placed || ids.sort().join(',') !== expected(it);
+      });
+      // An orphan (possibly of another subject) with a placed card is not ours to delete anymore.
+      const placedOrphans = orphans.filter(function (id) { return fresh.placedIds.indexOf(id) !== -1; });
+      if (placedOrphans.length) {
+        msg = { kind: 'error', text: 'Nada foi desfeito: a(s) aula(s) extra ' + placedOrphans.join(', ') + ' criada(s) pela troca já têm cartão alocado. ' +
+          'Desaloque ou apague no EduPage e tente de novo, ou use "Descartar registro".' };
+        return;
+      }
+      if (changed.length) {
+        msg = { kind: 'error', text: 'Nada foi desfeito: ' + changed.map(function (it) { return it.subject + ' ' + it.groups.join('+'); }).join(', ') +
+          ' mudou depois da troca (cartão alocado ou aulas alteradas). Ajuste no EduPage pelo backup baixado e use "Descartar registro".' };
+        return;
+      }
+      b.orphans = orphans;
+      const steps = b.items.map(function (it, i) {
+        const idOf = function (l) { const r = it.restored.filter(function (x) { return x.from === l.id; })[0]; return r ? r.id : l.id; };
+        return {
+          updates: it.before.filter(function (l) { return it.removed.indexOf(l.id) === -1; })
+            .map(function (l) { return { id: idOf(l), durationperiods: l.durationperiods, count: l.count }; }),
+          adds: it.before.filter(function (l) { return it.removed.indexOf(l.id) !== -1; }).map(function (l) {
+            return { from: l.id, row: { subjectid: l.subjectid, teacherids: l.teacherids || [], classids: l.classids || [], groupids: l.groupids || [],
+              metaclassroomidss: l.metaclassroomidss || [], count: l.count, durationperiods: l.durationperiods } };
+          }),
+          removes: it.added.slice().concat(i === 0 ? b.orphans : [])
+        };
+      });
+      await sendReblock(steps, {
+        added: function (i, id, from) {
+          const it = b.items[i];
+          it.removed = it.removed.filter(function (x) { return x !== from; });
+          it.restored.push({ from: from, id: id });
+          savePrevBackups(b);
+        },
+        removed: function (i, id) {
+          b.items[i].added = b.items[i].added.filter(function (x) { return x !== id; });
+          b.orphans = b.orphans.filter(function (x) { return x !== id; });
+          savePrevBackups(b);
+        },
+        extra: function (id) { b.orphans.push(id); savePrevBackups(b); }
+      });
+      const check = await readPairs(b.items);
+      const failed = [];
+      b.items.forEach(function (it, i) {
+        const src = it.before.length ? lessonSignature(it.before[0]) : null; // an add has no lessons before
+        const ok = check[i].cardsOk && check[i].rows.length === it.before.length && blocksLabel(check[i].blocks) === it.beforeBlocks &&
+          check[i].rows.every(function (l) { return lessonSignature(l) === src; });
+        if (!ok) failed.push(it.subject + ' (' + it.groups.join(', ') + ')');
+        S.audit.push({ at: new Date().toISOString(), action: 'undo-lesson-blocks-from-previous', ttgpid: S.ttgpid, doc: S.docName,
+          subject: it.subject, groups: it.groups, before: it.before, after: check[i].rows, restored: it.restored, orphans: i === 0 ? orphansBefore : [],
+          afterBlocks: blocksLabel(check[i].blocks), target: it.beforeBlocks, verifyOk: ok });
+      });
+      msg = failed.length
+        ? { kind: 'error', text: 'Desfazer não conferiu para: ' + failed.join(', ') + '. Pode tentar de novo.' }
+        : { kind: 'ok', text: b.kind === 'add' ? 'Desfeito: ' + b.items.length + ' aula(s) adicionada(s) do horário anterior removida(s).'
+          : 'Desfeito: ' + b.items.length + ' aula(s) com os blocos de antes.' };
+      if (!failed.length && (b.createdSubjects || []).length) {
+        const kept = await removeCreatedSubjects(b);
+        if (kept.length) msg.text += ' A(s) disciplina(s) ' + kept.map(function (c) { return c.name; }).join(', ') + ' ficou(aram): outras aulas usam.';
+      }
+      if (!failed.length) {
+        dropPrevBackup(b);
+        const remapped = remapOlderBackups([].concat.apply([], b.items.map(function (it) { return it.restored; })));
+        if (!savePrevBackups.apply(null, remapped)) {
+          msg = { kind: 'error', text: msg.text + ' Atenção: não consegui gravar o registro neste navegador; depois de recarregar, "Descartar registro" desta troca.' };
+        }
+      }
+    } catch (e) {
+      msg = { kind: 'error', text: 'Desfazer parou com erro: ' + e.message.replace(/\.$/, '') + '. Pode tentar de novo (também depois de recarregar).' };
+    } finally {
+      S.busy = false;
+      await replanAfterWrite();
+      S.message = withReplanError(msg);
+      render();
+    }
+  }
+
+
   // ---------------------------------------------------------------- reuniões (docente, ensino)
 
   /**
@@ -2851,7 +3814,8 @@
     { id: 'rooms', label: 'Salas', group: 'cad' },
     { id: 'subjectRooms', label: 'Salas × Disciplinas', group: 'cad' },
     { id: 'lessons', label: 'Criar aulas', group: 'aulas' },
-    { id: 'meetings', label: 'Reuniões', group: 'aulas' }
+    { id: 'meetings', label: 'Reuniões', group: 'aulas' },
+    { id: 'prev', label: 'Horário anterior', group: 'aulas' }
   ];
 
   /** Top-level groups of the nav; the second row shows only the tabs of the open group. */
@@ -2948,6 +3912,19 @@
     '.rlabel{font-size:12px}.rlabel small{display:block;color:#6b7280}',
     'select{width:100%;background:#0b0d12;color:#e5e7eb;border:1px solid #374151;border-radius:7px;padding:5px;font:inherit;font-size:12px}',
     'select.sugg{border-color:#1d4ed8}',
+    '.modal.wide{width:min(1120px,96vw)}',
+    '.navchips{display:flex;flex-wrap:wrap;gap:6px;align-items:center;position:sticky;top:-12px;background:#0f1117;padding:6px 0;z-index:1}',
+    '.navchips input{flex:1 1 200px;width:auto;max-width:280px;margin-left:auto}',
+    '.chipbtn{font:inherit;font-size:11.5px;background:#111827;border:1px solid #273449;border-radius:99px;padding:2px 10px;color:#93c5fd;cursor:pointer}',
+    '.chipbtn:hover{border-color:#1d4ed8}',
+    '.dsec{display:flex;flex-direction:column;gap:6px;scroll-margin-top:44px}.dsec h4{display:flex;gap:6px;align-items:center}',
+    '.dsec table{border:1px solid #1f2937;border-radius:8px}',
+    '.blk{font:11px ui-monospace,Menlo,monospace;padding:0 6px;border-radius:4px;background:#1f2937;color:#e5e7eb}',
+    '.blk.old{background:#3a2a16;color:#fde68a}.blk.new{background:#0c1a33;color:#bfdbfe}',
+    '.seg{display:inline-flex;gap:10px}.seg label{display:inline-flex;gap:4px;align-items:center;cursor:pointer;color:#cbd5e1}',
+    '.chk{display:inline-flex;gap:4px;align-items:center;cursor:pointer;color:#cbd5e1}',
+    '.seg input{margin:0;accent-color:#b45309}',
+    'input[type=search]{width:100%;box-sizing:border-box;background:#0b0d12;color:#e5e7eb;border:1px solid #374151;border-radius:7px;padding:6px 8px;font:inherit;font-size:12px}',
     '.picks{display:grid;grid-template-columns:repeat(3,1fr);gap:2px 8px}.pick{font-size:12px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}'
   ].join('');
 
@@ -2970,7 +3947,8 @@
       '<input type="file" id="fileDist" multiple accept=".csv,text/csv,.json,application/json" hidden>' +
       '<input type="file" id="fileRooms" accept=".csv,text/csv" hidden>' +
       '<input type="file" id="fileSubjectRooms" accept=".csv,text/csv" hidden>' +
-      '<input type="file" id="filePrefs" accept=".csv,text/csv" hidden>';
+      '<input type="file" id="filePrefs" accept=".csv,text/csv" hidden>' +
+      '<input type="file" id="fileAsc" accept=".xml,text/xml,application/xml" hidden>';
     UI.shadow = shadow;
     UI.panel = shadow.getElementById('panel');
     UI.hdr = shadow.getElementById('hdr');
@@ -2987,6 +3965,7 @@
     bindFile('fileRooms', function (files) { onRoomFile('rooms', files && files[0]); });
     bindFile('fileSubjectRooms', function (files) { onRoomFile('subjectRooms', files && files[0]); });
     bindFile('filePrefs', function (files) { onPrefsFile(files); });
+    bindFile('fileAsc', function (files) { onAscFile(files); });
     shadow.addEventListener('click', function (ev) {
       const btn = ev.target.closest('[data-action]');
       if (btn && !btn.disabled) onAction(btn.getAttribute('data-action'), btn);
@@ -3016,8 +3995,8 @@
   }
 
   /** Ask for confirmation in the footer, next to the actions. */
-  function ask(kind, text) {
-    S.confirm = { kind: kind, text: text };
+  function ask(kind, text, data) {
+    S.confirm = { kind: kind, text: text, data: data };
     return render();
   }
 
@@ -3075,10 +4054,11 @@
           applyPrefs: applyPreferences, undoPrefs: undoPreferences,
           createLessons: applyCreateLessons, undoLessons: undoCreateLessons,
           lessonRooms: applyLessonRooms, undoLessonRooms: undoLessonRooms,
+          prevBlocks: applyPrevBlocks, prevAdds: applyPrevAdds, undoPrevBlocks: undoPrevBlocks, discardPrevBackup: discardPrevBackup,
           meetingDocente: function () { return applyMeeting('docente'); }, meetingEnsino: function () { return applyMeeting('ensino'); },
           undoMeetingDocente: function () { return undoMeeting('docente'); }, undoMeetingEnsino: function () { return undoMeeting('ensino'); }
         }[pending && pending.kind];
-        return run ? run() : render();
+        return run ? run(pending.data) : render();
       }
       case 'cancel':
         S.confirm = null;
@@ -3152,6 +4132,48 @@
         return openLessonResolver();
       case 'lessonResolverApply':
         return applyLessonResolver();
+      case 'planPrev':
+        S.message = null;
+        return planPrevious();
+      case 'openPrevDashboard':
+        return openPrevDashboard();
+      case 'prevDashboardSave':
+        return savePrevDashboard();
+      case 'prevBlocks':
+      {
+        const sw = prevToSwitch();
+        const loads = sw.filter(function (r) { return S.prevPlan.load.indexOf(r) !== -1; });
+        return ask('prevBlocks', 'Trocar para o horário anterior ' + sw.length + ' aula(s) de "' + S.docName + '" (' + S.ttgpid + ')' +
+          (loads.length ? ', das quais ' + loads.length + ' mudam de carga (' + loads.map(function (r) {
+            return r.cur + ' ' + r.labels.join('+') + ': ' + blocksLabel(r.curBlocks) + ' → ' + blocksLabel(r.oldBlocks);
+          }).join('; ') + ')' : '') +
+          '? Pode criar ou remover aulas quando os tamanhos mudam (3+2 = duas aulas). Um backup é baixado antes.');
+      }
+      case 'prevAdds': {
+        const adds = prevToAdd();
+        const news = adds.filter(function (r) { return !r.add.subjectId; }).map(function (r) { return r.add.create.name; })
+          .filter(function (n, i, all) { return all.indexOf(n) === i; });
+        return ask('prevAdds', 'Adicionar ' + adds.length + ' aula(s) do horário anterior em "' + S.docName + '" (' + S.ttgpid + '), com os blocos, ' +
+          'turmas e professores do XML e sem sala?' + (news.length ? ' Cria também ' + news.length + ' disciplina(s): ' + news.join(', ') + '.' : '') +
+          ' Um backup é baixado antes.');
+      }
+      case 'undoPrevBlocks':
+        if (prevLast().kind === 'add') {
+          return ask('undoPrevBlocks', 'Remover as ' + prevLast().items.length + ' aula(s) adicionada(s) do horário anterior' +
+            ((prevLast().createdSubjects || []).length ? ' e as disciplinas criadas junto' : '') + '?' +
+            (S.prevBackups.length > 1 ? ' Há ' + S.prevBackups.length + ' registros para desfazer, do mais recente para o mais antigo.' : '') +
+            (prevLast().ttgpid !== S.ttgpid ? ' Foi feito com o documento aberto como ttgpid ' + prevLast().ttgpid + ' (agora ' + S.ttgpid + '): confira que é o mesmo horário.' : ''),
+            prevLast().id);
+        }
+        return ask('undoPrevBlocks', 'Voltar os blocos de ' + prevLast().items.length + ' aula(s) para como estavam antes da ' +
+          (S.prevBackups.length > 1 ? 'última troca (há ' + S.prevBackups.length + ' trocas para desfazer, da mais recente para a mais antiga)?' : 'troca?') +
+          (prevLast().ttgpid !== S.ttgpid ? ' A troca foi feita com o documento aberto como ttgpid ' + prevLast().ttgpid + ' (agora ' + S.ttgpid + '): confira que é o mesmo horário.' : ''),
+          prevLast().id);
+      case 'discardPrevBackup':
+        return ask('discardPrevBackup', 'Descartar o registro de desfazer da troca de ' + prevLast().at + ' (' + prevLast().items.length +
+          ' aula(s))? As aulas ficam como estão; o arquivo de backup baixado continua com o estado de antes.' +
+          (S.prevBackups.length > 1 ? ' As trocas mais antigas das mesmas aulas podem deixar de poder ser desfeitas.' : ''),
+          prevLast().id);
       case 'lessonIssuesCopy':
         return copyText(S.lessonPlan ? S.lessonPlan.issues.concat(S.lessonPlan.info).join('\n') : '', 'Relatório copiado.');
       case 'openResolver':
@@ -3311,6 +4333,7 @@
       return [n || '✓', n ? 'warn' : 'ok'];
     }
     if (id === 'meetings' && Object.keys(S.meetingPlans).length) { const n = Object.keys(S.meetingPlans).filter(function (k) { return S.meetingPlans[k] && S.meetingPlans[k].changes.length; }).length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'prev' && S.prevPlan) { const n = prevToSwitch().length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreate.length + S.lessonPlan.toUpdateRooms.length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
       const p = S.subjectRoomPlan;
@@ -3363,7 +4386,7 @@
     UI.tabs.appendChild(sub);
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings })[S.tab]();
+    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings, prev: renderPrevious })[S.tab]();
     renderFooter();
   }
 
@@ -3691,7 +4714,8 @@
       ['Comparar de novo', 'planLessons', null, locked()],
       (p.issues.length || p.info.length) ? ['Copiar relatório', 'lessonIssuesCopy'] : null,
       S.createdLessons ? ['Desfazer criação', 'undoLessons', 'danger', locked()] : null,
-      S.lessonRoomsBackup ? ['Desfazer salas simultâneas', 'undoLessonRooms', 'danger', locked()] : null
+      S.lessonRoomsBackup ? ['Desfazer salas simultâneas', 'undoLessonRooms', 'danger', locked()] : null,
+      prevLast() ? [undoPrevLabel(), 'undoPrevBlocks', 'danger', locked()] : null
     ]));
   }
 
@@ -3759,6 +4783,286 @@
       add(UI.body, S.meetingBackups[kind] ? links([['Desfazer ' + M.subject, 'undoMeeting:' + kind, 'danger', locked()]]) : null);
     });
     add(UI.body, links([['Comparar de novo', 'planMeeting', null, locked()]]));
+  }
+
+  /** Tab "Anterior": previous timetable (aSc XML) × the lessons of this document. */
+  function renderPrevious() {
+    add(UI.body, el('p', 'lede', 'Compara o horário anterior (no aSc: Arquivo → Exportar → "aSc Timetables 2012 XML") com as aulas deste horário. ' +
+      'Onde a divisão em blocos mudou, escolha manter a atual ou voltar para a antiga.'));
+    add(UI.body, picker('fileAsc', 'Escolher XML do horário anterior…',
+      S.prevXml ? [S.prevXml.source.replace(/\.xml$/i, '') + ' · ' + S.prevXml.lessons + ' aulas'] : []));
+    if (!S.prevXml) {
+      add(UI.body, el('div', 'empty', 'Nada é gravado só por carregar o arquivo.'));
+      add(UI.body, prevLast() ? links([[undoPrevLabel(), 'undoPrevBlocks', 'danger', locked()], ['Descartar registro', 'discardPrevBackup', null, locked()]]) : null);
+      return;
+    }
+    const p = S.prevPlan;
+    if (!p) {
+      add(UI.body, el('div', 'empty', S.busy ? 'Comparando com o EduPage…' : 'Ainda não comparado.'),
+        button('Comparar com o EduPage', 'planPrev', 'secondary', locked()));
+      return;
+    }
+    const chosen = prevToSwitch().length;
+    const pendingUndo = !!prevFailed();
+    if (pendingUndo) {
+      const c = el('div', 'callout');
+      c.appendChild(el('span', null, 'Uma troca não terminou conferida. Use "Desfazer trocas" (pode repetir) antes de trocar de novo; ' +
+        'se o desfazer for recusado, ajuste no EduPage pelo backup baixado e use "Descartar registro".'));
+      add(UI.body, c);
+    }
+    add(UI.body, kpis([
+      [p.same, 'conferem', 'ok'],
+      [p.blocks.length, 'blocos ≠', p.blocks.length ? 'warn' : 'ok'],
+      [p.load.length + p.names.length + p.turmas.length, 'outras ≠', (p.load.length + p.names.length + p.turmas.length) ? 'warn' : 'ok'],
+      [p.absent.length, 'não estão aqui']
+    ]));
+    add(UI.body, button('Abrir comparação', 'openPrevDashboard', 'secondary', locked()));
+    const toAdd = prevToAdd().length;
+    add(UI.body, chosen
+      ? button('Trocar ' + chosen + ' aula(s) para o horário anterior', 'prevBlocks', 'primary', locked() || pendingUndo)
+      : el('div', p.blocks.length + p.load.length ? 'empty' : 'done', p.blocks.length + p.load.length ? 'Nenhuma troca escolhida: tudo fica como está.'
+        : '✓ Blocos e carga conferem com o horário anterior'));
+    add(UI.body, toAdd ? button('Adicionar ' + toAdd + ' aula(s) do horário anterior', 'prevAdds', 'primary', locked() || pendingUndo) : null);
+    add(UI.body, links([
+      ['Comparar de novo', 'planPrev', null, locked()],
+      prevLast() ? [undoPrevLabel(), 'undoPrevBlocks', 'danger', locked()] : null,
+      prevLast() ? ['Descartar registro', 'discardPrevBackup', null, locked()] : null
+    ]));
+  }
+
+  /** "Desfazer trocas" link text (how many switches can still be undone). */
+  function undoPrevLabel() { return 'Desfazer trocas' + (S.prevBackups.length > 1 ? ' (' + S.prevBackups.length + ')' : ''); }
+
+  /** Small mono pill for a block list ("3+2"); tone "old" or "new". */
+  function blockPill(blocks, tone) {
+    return el('span', 'blk ' + (tone || ''), Array.isArray(blocks) ? blocksLabel(blocks) : String(blocks));
+  }
+
+  /**
+   * Full-size comparison (overlay): summary tiles, section chips, a filter, then one table per kind
+   * of difference. "Blocos diferentes" has a choice per row (Manter / Antiga), "Não estão neste horário" an
+   * "Adicionar" checkbox on rows that resolved exactly; "Salvar escolhas"
+   * keeps them in the panel state — nothing is written until the tab's confirm.
+   */
+  function openPrevDashboard() {
+    const p = S.prevPlan;
+    if (!p) return;
+    closeResolver();
+    const overlay = el('div', 'overlay');
+    overlay.id = 'resolver';
+    const box = el('div', 'modal wide');
+    const head = el('div', 'mh');
+    head.appendChild(el('h3', null, 'Horário anterior × ' + (S.docName || 'este horário')));
+    const x = button('×', 'resolverClose', 'icon');
+    x.title = 'Fechar';
+    head.appendChild(x);
+    box.appendChild(head);
+    const body = el('div', 'mb');
+    body.appendChild(el('p', 'lede', S.prevXml.source + ' comparado com as aulas de "' + S.docName + '". Cada linha é uma disciplina numa turma ou grupo; ' +
+      p.same + ' de ' + p.total + ' conferem e não aparecem. Nomes casam sem acentos, maiúsculas, pontuação e conectivos; conjuntas em qualquer ordem.'));
+    body.appendChild(kpis([
+      [p.same, 'conferem', 'ok'], [p.blocks.length, 'blocos ≠', 'warn'], [p.load.length, 'carga ≠', p.load.length ? 'warn' : ''],
+      [p.names.length, 'nome ≠'], [p.turmas.length, 'turma ≠'], [p.absent.length, 'não estão aqui']
+    ]));
+    const sections = [
+      ['blocks', 'Blocos diferentes', p.blocks], ['load', 'Carga diferente', p.load], ['names', 'Nome diferente', p.names],
+      ['turmas', 'Turma/grupo diferente', p.turmas], ['absent', 'Não estão neste horário', p.absent],
+      ['ead', 'Partes EAD / assíncronas', p.ead], ['other', 'Sem turma (atendimentos, reuniões…)', p.other], ['fresh', 'Só neste horário', p.fresh]
+    ].filter(function (s) { return s[2].length; });
+    const nav = el('div', 'navchips');
+    const filter = document.createElement('input');
+    filter.type = 'search';
+    filter.id = 'prevFilter';
+    filter.placeholder = 'Filtrar disciplina ou turma…';
+    filter.setAttribute('aria-label', 'Filtrar disciplina ou turma');
+    const secEls = {};
+    sections.forEach(function (s) {
+      const chip = el('button', 'chipbtn', s[1] + ' · ' + s[2].length);
+      chip.type = 'button';
+      chip.addEventListener('click', function () { secEls[s[0]].scrollIntoView({ block: 'start', behavior: 'smooth' }); });
+      nav.appendChild(chip);
+    });
+    nav.appendChild(filter);
+    body.appendChild(nav);
+
+    const radios = [], checks = [];
+    const groupsText = function (r) { return (r.labels || []).join(' + ') || '—'; };
+    const save = button('Salvar escolhas', 'prevDashboardSave', 'primary');
+    const count = function () {
+      const n = radios.filter(function (r) { return r.checked && r.value === 'old' && !r.disabled; }).length;
+      const a = checks.filter(function (c) { return c.checked; }).length;
+      const parts = [];
+      if (n) parts.push(n + ' para antiga');
+      if (a) parts.push(a + ' para adicionar');
+      save.textContent = 'Salvar escolhas · ' + (parts.length ? parts.join(', ') : 'manter todas');
+    };
+    /** Manter / Antiga radios of one row (or why it cannot switch). */
+    const choiceCell = function (r) {
+      if (r.placed) return { text: 'cartão alocado' };
+      if (r.mixed) return { text: 'aulas com professor/sala/termo diferentes' };
+      const seg = el('div', 'seg');
+      [['keep', 'Manter'], ['old', 'Antiga']].forEach(function (o) {
+        const lab = el('label');
+        const rb = document.createElement('input');
+        rb.type = 'radio';
+        rb.name = 'pb-' + r.key;
+        rb.value = o[0];
+        rb.setAttribute('data-key', r.key);
+        rb.checked = (S.prevChoices[r.key] || 'keep') === o[0];
+        rb.addEventListener('change', count);
+        radios.push(rb);
+        lab.appendChild(rb);
+        lab.appendChild(document.createTextNode(o[1]));
+        seg.appendChild(lab);
+      });
+      return { node: seg };
+    };
+    /** "Todas: antiga / Todas: manter" for the visible rows of one section. */
+    const bulkChoices = function (rows) {
+      const keys = rows.map(function (r) { return r.key; });
+      const bulk = el('div', 'links');
+      [['Todas: antiga', 'old'], ['Todas: manter', 'keep']].forEach(function (b) {
+        const btn = el('button', 'link', b[0]);
+        btn.type = 'button';
+        btn.addEventListener('click', function () {
+          radios.forEach(function (r) {
+            if (r.value === b[1] && keys.indexOf(r.getAttribute('data-key')) !== -1 && r.closest('tr').style.display !== 'none') r.checked = true;
+          });
+          count();
+        });
+        bulk.appendChild(btn);
+      });
+      return bulk;
+    };
+    const build = {
+      blocks: function (c) {
+        c.appendChild(el('p', 'lede', 'Mesma disciplina, mesmas turmas e mesma carga; só a divisão em cartões mudou. "Antiga" grava a divisão do XML ' +
+          '(tamanhos diferentes viram uma aula por tamanho). Não trocam: aulas com cartão já alocado, ou várias aulas do par com professor, sala ou termo diferentes.'));
+        c.appendChild(bulkChoices(p.blocks));
+        c.appendChild(table(['Disciplina', 'Turma', 'Per.', 'Atual', 'Antiga', 'Usar'], p.blocks.map(function (r) {
+          return { cells: [{ text: r.cur, cls: 'k' }, groupsText(r), String(r.periods), { node: blockPill(r.curBlocks, 'new') },
+            { node: blockPill(r.oldBlocks, 'old') }, choiceCell(r)] };
+        }), ['31%', '19%', '6%', '10%', '10%', '24%']));
+      },
+      load: function (c) {
+        c.appendChild(el('p', 'lede', 'Mesma disciplina e mesmas turmas, mas o número de períodos mudou. "Antiga" grava a carga e os blocos do XML ' +
+          '(aumenta ou diminui os cartões); "Manter" deixa a carga atual. Não trocam: aulas com cartão já alocado, ou com professor, sala ou termo diferentes.'));
+        c.appendChild(bulkChoices(p.load));
+        c.appendChild(table(['Disciplina', 'Turma', 'Atual', 'Antiga', 'Usar'], p.load.map(function (r) {
+          return { cells: [{ text: r.cur, cls: 'k' }, groupsText(r), { node: blockPill(r.curBlocks, 'new') },
+            { node: blockPill(r.oldBlocks, 'old') }, choiceCell(r)] };
+        }), ['34%', '20%', '11%', '11%', '24%']));
+      },
+      names: function (c) {
+        c.appendChild(el('p', 'lede', '"grafia" = só maiúsculas, acentos ou pontuação (a linha também é comparada nas outras seções). ' +
+          '"nome parecido" é só sugestão e não é comparado.'));
+        c.appendChild(table(['Tipo', 'No XML', 'Neste horário', 'Turma'], p.names.map(function (r) {
+          return { cells: [{ node: el('span', 'tag', r.kind) }, r.xml, { text: r.cur, cls: 'k' }, groupsText(r)] };
+        }), ['17%', '33%', '33%', '17%']));
+      },
+      turmas: function (c) {
+        c.appendChild(table(['Disciplina', 'Turma no XML', 'Turmas neste horário'], p.turmas.map(function (r) {
+          return { cells: [{ text: r.cur, cls: 'k' }, groupsText(r), r.curLabels.join(' | ') || '—'] };
+        }), ['40%', '25%', '35%']));
+      },
+      absent: function (c) {
+        c.appendChild(el('p', 'lede', '"Adicionar" cria a aula com os blocos, as turmas e os professores do XML, sem sala; ' +
+          'se a disciplina não existe, cria também a disciplina (nome e abreviatura do XML, sem distribuição). ' +
+          'Só linhas que casam exatamente (disciplina, turma/grupo e cada professor) podem ser adicionadas.'));
+        const bulk = el('div', 'links');
+        [['Todas: adicionar', true], ['Nenhuma', false]].forEach(function (b) {
+          const btn = el('button', 'link', b[0]);
+          btn.type = 'button';
+          btn.addEventListener('click', function () {
+            checks.forEach(function (cb) { if (cb.closest('tr').style.display !== 'none') cb.checked = b[1]; });
+            count();
+          });
+          bulk.appendChild(btn);
+        });
+        if (p.absent.some(function (r) { return r.add && r.add.ok; })) c.appendChild(bulk);
+        c.appendChild(table(['Disciplina (XML)', 'Turma', 'Blocos', 'Professores', 'Situação', 'Adicionar'], p.absent.map(function (r) {
+          let last;
+          if (r.add && r.add.ok) {
+            const lab = el('label', 'chk');
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.setAttribute('data-add', r.addKey);
+            cb.checked = !!S.prevAdds[r.addKey];
+            cb.setAttribute('aria-label', 'Adicionar ' + r.xml + ' ' + groupsText(r));
+            cb.addEventListener('change', count);
+            checks.push(cb);
+            lab.appendChild(cb);
+            lab.appendChild(document.createTextNode(r.add.create ? 'criar disciplina' : 'sim'));
+            last = { node: lab };
+          } else {
+            last = { text: r.add ? r.add.why : '—' };
+          }
+          return { cells: [{ text: r.xml, cls: 'k' }, groupsText(r), { node: blockPill(r.oldBlocks, 'old') },
+            (r.add && r.add.ok ? r.add.teacherNames : r.teachers).join(', ') || '—', r.why, last] };
+        }), ['26%', '12%', '8%', '16%', '16%', '22%']));
+      },
+      ead: function (c) {
+        c.appendChild(el('p', 'lede', 'A parte EAD era uma disciplina à parte; neste horário a carga EAD não vira aula.'));
+        c.appendChild(table(['Disciplina (XML)', 'Turma', 'Per.', 'Disciplina presencial'], p.ead.map(function (r) {
+          return { cells: [{ text: r.xml, cls: 'k' }, groupsText(r), String(r.periods), r.cur || '—'] };
+        }), ['38%', '20%', '8%', '34%']));
+      },
+      other: function (c) {
+        c.appendChild(table(['Disciplina (XML)', 'Turma', 'Per.', 'Professores'], p.other.map(function (r) {
+          return { cells: [{ text: r.xml, cls: 'k' }, groupsText(r), String(r.periods), r.teachers.join(', ')] };
+        }), ['32%', '18%', '8%', '42%']));
+      },
+      fresh: function (c) {
+        c.appendChild(table(['Disciplina', 'Turma', 'Blocos'], p.fresh.map(function (r) {
+          return { cells: [{ text: r.cur, cls: 'k' }, groupsText(r), { node: blockPill(r.curBlocks, 'new') }] };
+        }), ['55%', '30%', '15%']));
+      }
+    };
+    sections.forEach(function (s) {
+      const sec = el('section', 'dsec');
+      const h = el('h4', null, s[1] + ' ');
+      h.appendChild(el('span', 'tag', String(s[2].length)));
+      sec.appendChild(h);
+      build[s[0]](sec);
+      secEls[s[0]] = sec;
+      body.appendChild(sec);
+    });
+    filter.addEventListener('input', function () {
+      const q = normalizeText(filter.value);
+      Array.prototype.forEach.call(body.querySelectorAll('tr'), function (tr) {
+        if (!tr.querySelector('td')) return;
+        tr.style.display = !q || normalizeText(tr.textContent).indexOf(q) !== -1 ? '' : 'none';
+      });
+    });
+    box.appendChild(body);
+    const foot = el('div', 'mf');
+    foot.appendChild(button('Cancelar', 'resolverClose', 'ghost'));
+    save.style.width = 'auto';
+    foot.appendChild(save);
+    box.appendChild(foot);
+    overlay.appendChild(box);
+    overlay.addEventListener('click', function (ev) { if (ev.target === overlay) closeResolver(); });
+    UI.shadow.appendChild(overlay);
+    S.resolverOpen = true;
+    count();
+  }
+
+  /** Keep the dashboard's Manter/Antiga choices (panel state only) and close it. */
+  function savePrevDashboard() {
+    const radios = UI.shadow.querySelectorAll('#resolver input[type=radio]');
+    Array.prototype.forEach.call(radios, function (r) {
+      if (!r.checked) return;
+      const key = r.getAttribute('data-key');
+      if (r.value === 'old') S.prevChoices[key] = 'old';
+      else delete S.prevChoices[key];
+    });
+    Array.prototype.forEach.call(UI.shadow.querySelectorAll('#resolver input[type=checkbox][data-add]'), function (cb) {
+      const key = cb.getAttribute('data-add');
+      if (cb.checked) S.prevAdds[key] = true;
+      else delete S.prevAdds[key];
+    });
+    closeResolver();
+    return render();
   }
 
   // ---------------------------------------------------------------- lesson decisions modal
@@ -4022,7 +5326,11 @@
       semiPresentialSplit: semiPresentialSplit,
       subjectShort: subjectShort,
       turmaPrefix: turmaPrefix,
-      parseRooms: parseRooms
+      parseRooms: parseRooms,
+      parseAscXml: parseAscXml,
+      ascPairs: ascPairs,
+      reblockSteps: reblockSteps,
+      subjectPairKey: subjectPairKey
     };
     if (!S.gsh) {
       S.message = { kind: 'error', text: '__gsh não encontrado nesta página. Recarregue o editor e cole o script de novo.' };
