@@ -43,7 +43,10 @@
  *    (Optimal before the marker, Normal after). Subjects no CSV row matches get the "Qualquer Sala"
  *    rooms as Optimal. Reports every mismatch; backup + verify + undo.
  * 7. Aulas: rows offered in the document's semester ("… 2027-1" → P/Q) → `add lessons`, one per
- *    subject × group: count 1, durationperiods = total − EAD, the semester's teacher(s) (several rows
+ *    subject × group, cut into blocks (cards): presential periods = total − EAD (or the "N pres." of
+ *    column D); up to 3 stay one block, more is split in half (4 → 2+2, 5 → 3+2); "Blocos…" sets
+ *    the blocks per discipline (saved per timetable). Same-size blocks = one lesson with count N;
+ *    different sizes (3+2) = one lesson per size, the semester's teacher(s) (several rows
  *    = decided in the "Decidir…" modal: co-teaching, G1/G2 split or separate), classids/groupids of the turma (joint subject → both classes), rooms
  *    `[["*subject"]]`, plus a 2nd slot from the "(Simultânea)" columns of the subject-rooms CSV
  *    (also added to existing lessons via "Gravar sala simultânea"). The server creates the unplaced cards.
@@ -77,7 +80,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.16.0';
+  const VERSION = '1.27.0';
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   /** Fields re-read to prove that only `timeoff` changed. */
   const TEACHER_FIELDS = ['id', 'firstname', 'lastname', 'name', 'short', 'color', 'timeoff',
@@ -119,7 +122,7 @@
     prefsCsv: null,
     prefPlan: null,
     prefBackup: null,
-    manualMap: { subjects: {}, rooms: {}, lessons: {} },
+    manualMap: { subjects: {}, rooms: {}, lessons: {}, blocks: {} },
     resolverOpen: false,
     lessonPlan: null,
     createdLessons: null,
@@ -135,7 +138,8 @@
     prevBackupsKey: null,
     prevBackupsDropped: {},
     prevSaveOk: true,
-    groupTab: {}
+    groupTab: {},
+    reblockPick: {}
   };
 
   // ---------------------------------------------------------------- page context
@@ -1317,9 +1321,9 @@
     try {
       const raw = localStorage.getItem(manualMapKey());
       const m = raw ? JSON.parse(raw) : null;
-      if (m && m.subjects && m.rooms) { m.lessons = m.lessons || {}; return m; }
+      if (m && m.subjects && m.rooms) { m.lessons = m.lessons || {}; m.blocks = m.blocks || {}; return m; }
     } catch (e) { /* ignore */ }
-    return { subjects: {}, rooms: {}, lessons: {} };
+    return { subjects: {}, rooms: {}, lessons: {}, blocks: {} };
   }
 
   /** Persist manual matches for this document (never throws). */
@@ -2089,9 +2093,51 @@
 
   /** Card length limit: one shift has 6 periods (M1–M6, T1–T6, N1–N6). */
   const MAX_DURATION = 6;
+  /** Up to this many periods a discipline stays one block; more is split in half. */
+  const DEFAULT_BLOCK_MAX = 3;
+
+  /**
+   * Default blocks of a lesson: up to DEFAULT_BLOCK_MAX periods together, more split in half
+   * (larger half first): 3 → [3], 4 → [2,2], 5 → [3,2], 6 → [3,3].
+   * @param {number} periods
+   * @returns {number[]}
+   */
+  function defaultBlocks(periods) {
+    return periods <= DEFAULT_BLOCK_MAX ? [periods] : [Math.ceil(periods / 2), Math.floor(periods / 2)];
+  }
+
+  /**
+   * Every way to cut `periods` into blocks of at most `max` (each in non-increasing order),
+   * largest blocks first: 4 → [[4],[3,1],[2,2],[2,1,1],[1,1,1,1]].
+   * @param {number} periods
+   * @param {number} max
+   * @returns {number[][]}
+   */
+  function blockPartitions(periods, max) {
+    if (periods === 0) return [[]];
+    const out = [];
+    for (let b = Math.min(periods, max); b >= 1; b -= 1) {
+      blockPartitions(periods - b, b).forEach(function (rest) { out.push([b].concat(rest)); });
+    }
+    return out;
+  }
 
   /** "3+2" label of a block list. */
   function blocksLabel(blocks) { return blocks.join('+'); }
+
+  /**
+   * Parse a saved "3+2" block list; null when it is not a valid cut of `periods`
+   * (wrong sum, block < 1 or > MAX_DURATION).
+   * @param {string} value
+   * @param {number} periods
+   * @returns {number[]|null}
+   */
+  function parseBlocks(value, periods) {
+    if (!/^\d+(\+\d+)*$/.test(String(value || ''))) return null;
+    const b = String(value).split('+').map(Number).sort(function (x, y) { return y - x; });
+    const sum = b.reduce(function (n, x) { return n + x; }, 0);
+    return sum === periods && b.every(function (x) { return x >= 1 && x <= MAX_DURATION; }) ? b : null;
+  }
 
   /**
    * EduPage lessons for a block list: a lesson has one card length (`durationperiods`) and
@@ -2115,6 +2161,9 @@
     lessons.forEach(function (l) { for (let i = 0; i < (l.count || 0); i += 1) b.push(l.durationperiods); });
     return b.sort(function (x, y) { return y - x; });
   }
+
+  /** Manual-map key of a discipline's block choice (per subject and number of periods). */
+  function blockKey(subjectName, periods) { return matchKey(subjectName) + '|' + periods; }
   /** Lesson room pool: use the subject's rooms (Ótima/Normal set in "Salas × Disc."). */
   const LESSON_ROOMS = [['*subject']];
   /** Fields re-read to verify created lessons. */
@@ -2218,9 +2267,13 @@
         groups: ['id', 'name', 'classid', 'entireclass'],
         teachers: ['id', 'short', 'name', 'firstname', 'lastname'],
         classrooms: ['id', 'name', 'short'],
-        lessons: LESSON_FIELDS
+        lessons: PREV_LESSON_FIELDS,
+        cards: ['id', 'lessonid', 'period']
       });
       S.docName = (t.globals && t.globals[0] && t.globals[0].tt_name) || S.docName;
+      ensurePrevBackups(); // "Ajustar" writes to the same undo stack as the previous-timetable switch
+      const placedLesson = {};
+      (t.cards || []).forEach(function (c) { if (c.period !== '' && c.period != null) placedLesson[c.lessonid] = true; });
       const sem = docSemester(S.docName);
       if (!sem) throw new Error('não sei o semestre do horário "' + S.docName + '" (esperado "… 2027-1" ou "… 2027-2")');
       const subjects = t.subjects || [], classes = t.classes || [], groups = t.groups || [], teachers = t.teachers || [];
@@ -2256,10 +2309,6 @@
         if (duration === 0) { eadOnly.push(where + ' — ' + total + ' período(s), ' + (semi ? 'nenhum presencial' : 'todos EAD')); return; }
         if (duration === null || !Number.isInteger(duration) || duration < 1) {
           issues.push(where + ': duração inválida (total ' + total + ', EAD ' + d.duracaoEad + ').');
-          return;
-        }
-        if (duration > MAX_DURATION) {
-          issues.push(where + ': ' + duration + ' períodos presenciais não cabem em um turno (máx. ' + MAX_DURATION + ').');
           return;
         }
         // Teacher of this semester.
@@ -2311,7 +2360,7 @@
         const it = Object.assign({ key: r0.subject.id + '|' + recs.map(function (r) { return r.group.id; }).join(','),
           subjectId: r0.subject.id, subjectName: r0.subject.name, subjectShort: r0.subject.short,
           classIds: [], classShorts: [], groupIds: [], groupLabels: [], teacherIds: [], teacherNames: [],
-          duration: r0.duration, count: 1, joint: r0.joint, sources: [] }, extra || {});
+          duration: r0.duration, joint: r0.joint, sources: [] }, extra || {});
         recs.forEach(function (r) {
           if (r.duration !== it.duration) issues.push(it.subjectName + ': duração diferente entre as linhas (' + it.duration + ' × ' + r.duration + '); usada ' + it.duration + '.');
           if (it.classIds.indexOf(r.cls.id) === -1) { it.classIds.push(r.cls.id); it.classShorts.push(r.cls.short); }
@@ -2352,6 +2401,36 @@
         }
       });
 
+      // Blocks (cards): the operator's choice for the discipline ("Blocos…"), else the default.
+      const blockRows = {}, blockOrder = [];
+      const planned = order.filter(function (it) {
+        const key = blockKey(it.subjectName, it.duration);
+        const saved = S.manualMap.blocks[key];
+        const manual = saved ? parseBlocks(saved, it.duration) : null;
+        if (saved && !manual) info.push(it.subjectName + ': blocos salvos "' + saved + '" não valem para ' + it.duration + ' períodos — usado o padrão.');
+        const blocks = manual || defaultBlocks(it.duration);
+        if (it.duration >= 2) {
+          if (!blockRows[key]) {
+            blockRows[key] = { key: key, subjectName: it.subjectName, subjectShort: it.subjectShort, periods: it.duration,
+              choice: blocksLabel(blocks), defaultLabel: blocksLabel(defaultBlocks(it.duration)), manual: !!manual, groups: [],
+              options: blockPartitions(it.duration, MAX_DURATION).map(blocksLabel) };
+            blockOrder.push(key);
+          }
+          blockRows[key].groups.push(it.groupLabels.join(' + '));
+        }
+        if (blocks.some(function (b) { return b > MAX_DURATION; })) {
+          issues.push(it.subjectName + ' (' + it.groupLabels.join(', ') + '): bloco de ' + blocksLabel(blocks) +
+            ' períodos não cabe em um turno (máx. ' + MAX_DURATION + ') — escolha os blocos em "Blocos…".');
+          return false;
+        }
+        it.blocks = blocks;
+        it.blocksManual = !!manual;
+        it.lessons = blockLessons(blocks);
+        return true;
+      });
+      order.splice(0, order.length);
+      planned.forEach(function (it) { order.push(it); });
+
       // Joint lessons must have both courses; different teachers on the two rows are kept, but flagged.
       order.forEach(function (it) {
         if (it.joint && it.classIds.length < 2) info.push(it.subjectName + ': conjunta com só uma turma ofertada neste semestre (' + it.classShorts.join(', ') + ').');
@@ -2378,32 +2457,85 @@
       });
 
       // Already in the document: same subject and same groups (each existing lesson used once).
-      const existing = {};
+      const existing = {}, pairSize = {};
       (t.lessons || []).forEach(function (l) {
         const k = l.subjectid + '|' + (l.groupids || []).slice().sort().join(',');
         (existing[k] = existing[k] || []).push(l);
+        pairSize[k] = (pairSize[k] || 0) + 1;
       });
-      order.forEach(function (it) {
-        const l = (existing[it.subjectId + '|' + it.groupIds.slice().sort().join(',')] || []).shift();
-        if (!l) return;
-        it.existingId = l.id;
-        // Existing lesson: only the simultaneous slot is added/updated (never removed).
-        if (it.rooms.length > 1 && JSON.stringify(l.metaclassroomidss || []) !== JSON.stringify(it.rooms)) {
-          it.roomUpdate = { before: l.metaclassroomidss || [], after: it.rooms };
+      const toReblock = [];
+      // An item may be several lessons (3+2). Two passes, so the order of the items does not matter:
+      // first every item takes lessons of its own teachers (separate lessons of one subject × group
+      // differ only in teacher), then items still without a lesson take one other lesson of the pair
+      // (the difference is reported).
+      const poolOf = function (it) { return existing[it.subjectId + '|' + it.groupIds.slice().sort().join(',')] || []; };
+      const take = function (pool, list) { list.forEach(function (l) { pool.splice(pool.indexOf(l), 1); }); return list; };
+      const mineOf = {};
+      order.forEach(function (it, i) {
+        const pool = poolOf(it);
+        const tk = it.teacherIds.slice().sort().join(',');
+        mineOf[i] = take(pool, pool.filter(function (l) { return (l.teacherids || []).slice().sort().join(',') === tk; }).slice(0, it.lessons.length));
+      });
+      order.forEach(function (it, i) { if (!mineOf[i].length) mineOf[i] = take(poolOf(it), poolOf(it).slice(0, 1)); });
+      order.forEach(function (it, i) {
+        const mine = mineOf[i];
+        if (!mine.length) return;
+        it.existingId = mine[0].id;
+        it.existingIds = mine.map(function (l) { return l.id; });
+        // Existing lessons: only the simultaneous slot is added/updated (never removed).
+        const roomLessons = it.rooms.length > 1 ? mine.filter(function (l) { return JSON.stringify(l.metaclassroomidss || []) !== JSON.stringify(it.rooms); }) : [];
+        if (roomLessons.length) {
+          it.roomUpdate = { after: it.rooms, lessons: roomLessons.map(function (l) { return { id: l.id, before: l.metaclassroomidss || [] }; }) };
         }
         const diff = [];
-        if (l.durationperiods !== it.duration) diff.push('duração ' + l.durationperiods + ' → planilha ' + it.duration);
-        if ((l.teacherids || []).slice().sort().join(',') !== it.teacherIds.slice().sort().join(',')) diff.push('professores diferentes');
-        if (diff.length) info.push(it.subjectName + ' (' + it.groupLabels.join(', ') + '): já existe (' + l.id + ') com ' + diff.join(', ') + ' — não alterada.');
+        const have = blocksLabel(lessonsBlocks(mine));
+        let fix = '';
+        if (have !== blocksLabel(it.blocks)) {
+          diff.push('blocos ' + have + ' → planejado ' + blocksLabel(it.blocks));
+          // Re-blockable only when every lesson of the subject × groups is this item's, none is
+          // placed and they agree in teachers, rooms and terms (same rule as the switch).
+          const why = pairSize[it.subjectId + '|' + it.groupIds.slice().sort().join(',')] !== mine.length ? 'há aulas de outra linha na mesma turma'
+            : mine.some(function (l) { return placedLesson[l.id]; }) ? 'cartão já alocado'
+              : isMixed(mine) ? 'aulas com professor/sala/termo diferentes' : '';
+          const sum = function (b) { return b.reduce(function (n, x) { return n + x; }, 0); };
+          if (!why) {
+            toReblock.push({ key: it.subjectId + '|' + it.groupIds.slice().sort().join(','), cur: it.subjectName, subjectId: it.subjectId,
+              lessons: mine, labels: it.groupLabels, target: it.blocks, have: have, manual: !!it.blocksManual, blockKey: blockKey(it.subjectName, it.duration),
+              loadChange: sum(lessonsBlocks(mine)) !== sum(it.blocks) });
+          }
+          fix = why ? ' — não ajustável: ' + why + '.' : ' — use "Ajustar".';
+        }
+        mine.forEach(function (l) {
+          if ((l.teacherids || []).slice().sort().join(',') !== it.teacherIds.slice().sort().join(',') && diff.indexOf('professores diferentes') === -1) diff.push('professores diferentes');
+        });
+        if (diff.length) info.push(it.subjectName + ' (' + it.groupLabels.join(', ') + '): já existe (' + it.existingIds.join(', ') + ') com ' + diff.join(', ') + (fix || ' — não alterada.'));
       });
 
+      const toCreate = order.filter(function (it) { return !it.existingId; });
+      // "Ajustar" selection: kept across re-plans; new rows start ticked only when the operator
+      // chose the blocks ("Blocos…") or the load changed (column D), not for the default cut.
+      // Nor when the operator switched the pair to the previous timetable (Horário anterior), so
+      // "Ajustar" does not silently revert that choice.
+      const pick = {};
+      toReblock.forEach(function (r) {
+        r.fromPrev = S.prevBackups.some(function (b) {
+          return b.kind !== 'add' && b.items.some(function (i) { return i.subjectid + '|' + (i.groupids || []).slice().sort().join(',') === r.key; });
+        });
+        pick[r.key] = r.key in S.reblockPick ? S.reblockPick[r.key] : (r.manual || r.loadChange) && !r.fromPrev;
+      });
+      S.reblockPick = pick;
       S.lessonPlan = {
         semester: sem, offered: offered, otherSemester: otherSem, items: order,
-        toCreate: order.filter(function (it) { return !it.existingId; }),
+        toCreate: toCreate,
+        toReblock: toReblock,
+        toCreateLessons: toCreate.reduce(function (n, it) { return n + it.lessons.length; }, 0),
+        blockRows: blockOrder.map(function (k) { return blockRows[k]; }),
+        manualBlocks: blockOrder.filter(function (k) { return blockRows[k].manual; }).length,
         issues: issues, info: info, noTeacher: noTeacher, cases: cases, turmaCases: turmaCases, eadOnly: eadOnly,
         roomsLoaded: roomsLoaded, roomIssues: roomIssues,
         withSim: order.filter(function (it) { return it.rooms.length > 1; }),
         toUpdateRooms: order.filter(function (it) { return it.roomUpdate; }),
+        toUpdateRoomLessons: order.reduce(function (n, it) { return n + (it.roomUpdate ? it.roomUpdate.lessons.length : 0); }, 0),
         turmaPending: turmaCases.filter(function (c) { return !c.decided; }).length,
         undecided: cases.filter(function (c) { return !c.decided; }).length, existingLessons: (t.lessons || []).length
       };
@@ -2421,21 +2553,24 @@
    * then re-read every new lesson and its cards and verify each field.
    */
   async function applyCreateLessons() {
-    const items = S.lessonPlan.toCreate.slice();
+    // One EduPage lesson per block size of each planned item (3+2 → two lessons).
+    const rows = [];
+    S.lessonPlan.toCreate.forEach(function (it) { it.lessons.forEach(function (part) { rows.push({ item: it, part: part }); }); });
     S.busy = true;
-    S.message = { kind: 'info', text: 'Criando ' + items.length + ' aula(s)…' };
+    S.message = { kind: 'info', text: 'Criando ' + rows.length + ' aula(s)…' };
     render();
     const created = [];
     try {
-      for (let i = 0; i < items.length; i += CHUNK) {
-        const chunk = items.slice(i, i + CHUNK);
-        const json = await send({ op: 'add', data: { table: 'lessons', rows: chunk.map(function (it) {
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        const chunk = rows.slice(i, i + CHUNK);
+        const json = await send({ op: 'add', data: { table: 'lessons', rows: chunk.map(function (r) {
+          const it = r.item;
           return { subjectid: it.subjectId, teacherids: it.teacherIds, classids: it.classIds, groupids: it.groupIds,
-            count: it.count, durationperiods: it.duration, metaclassroomidss: it.rooms };
+            count: r.part.count, durationperiods: r.part.duration, metaclassroomidss: it.rooms };
         }) } });
         const ids = (json.r && json.r.data) || [];
         if (ids.length !== chunk.length) throw new Error('o EduPage devolveu ' + ids.length + ' id(s) para ' + chunk.length + ' aula(s)');
-        chunk.forEach(function (it, k) { created.push({ id: ids[k], item: it }); });
+        chunk.forEach(function (r, k) { created.push({ id: ids[k], item: r.item, part: r.part }); });
       }
     } catch (e) {
       S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. ' + created.length + ' aula(s) foram criadas antes do erro (veja "Desfazer criação").' };
@@ -2450,12 +2585,12 @@
       created.forEach(function (c) {
         const l = byId[c.id], it = c.item;
         const ok = !!l && l.subjectid === it.subjectId && same(l.teacherids, it.teacherIds) && same(l.classids, it.classIds) &&
-          same(l.groupids, it.groupIds) && l.count === it.count && l.durationperiods === it.duration &&
-          JSON.stringify(l.metaclassroomidss) === JSON.stringify(it.rooms) && cardsOf[c.id] === it.count;
+          same(l.groupids, it.groupIds) && l.count === c.part.count && l.durationperiods === c.part.duration &&
+          JSON.stringify(l.metaclassroomidss) === JSON.stringify(it.rooms) && cardsOf[c.id] === c.part.count;
         if (!ok) failed.push(it.subjectName + ' (' + it.groupLabels.join(', ') + ')');
         S.audit.push({ at: new Date().toISOString(), action: 'create-lesson', ttgpid: S.ttgpid, doc: S.docName, lessonId: c.id,
           subject: it.subjectName, groups: it.groupLabels, teachers: it.teacherNames, sources: it.sources,
-          after: l || null, cards: cardsOf[c.id] || 0, verifyOk: ok });
+          blocks: blocksLabel(it.blocks), planned: c.part, after: l || null, cards: cardsOf[c.id] || 0, verifyOk: ok });
       });
       S.createdLessons = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName,
         lessons: created.map(function (c) { return { id: c.id, subject: c.item.subjectName, groups: c.item.groupLabels }; }) };
@@ -2481,22 +2616,26 @@
   async function applyLessonRooms() {
     const items = S.lessonPlan.toUpdateRooms.slice();
     S.busy = true;
-    S.message = { kind: 'info', text: 'Gravando a sala simultânea de ' + items.length + ' aula(s)…' };
+    S.message = { kind: 'info', text: 'Gravando a sala simultânea de ' + S.lessonPlan.toUpdateRoomLessons + ' aula(s)…' };
     render();
     try {
-      const ids = items.map(function (it) { return it.existingId; });
+      const targets = [];
+      items.forEach(function (it) {
+        it.roomUpdate.lessons.forEach(function (l) { targets.push({ it: it, id: l.id, before: l.before }); });
+      });
+      const ids = targets.map(function (x) { return x.id; });
       const cards = ((await fetchTables({ cards: ['id', 'lessonid', 'classroomids'] })).cards || [])
         .filter(function (c) { return ids.indexOf(c.lessonid) !== -1; });
       S.lessonRoomsBackup = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName,
-        lessons: items.map(function (it) { return { id: it.existingId, subject: it.subjectName, groups: it.groupLabels, metaclassroomidss: it.roomUpdate.before }; }),
+        lessons: targets.map(function (x) { return { id: x.id, subject: x.it.subjectName, groups: x.it.groupLabels, metaclassroomidss: x.before }; }),
         cards: cards };
       downloadJson('audit-lesson-rooms-before-' + fileStamp() + '.json', S.lessonRoomsBackup);
-      const failed = await writeLessonRooms(items.map(function (it) {
-        return { id: it.existingId, label: it.subjectName + ' (' + it.groupLabels.join(', ') + ')', value: it.roomUpdate.after, before: it.roomUpdate.before };
+      const failed = await writeLessonRooms(targets.map(function (x) {
+        return { id: x.id, label: x.it.subjectName + ' (' + x.it.groupLabels.join(', ') + ')', value: x.it.roomUpdate.after, before: x.before };
       }), 'lesson-simultaneous-room');
       S.message = failed.length
         ? { kind: 'error', text: 'Gravado, mas a conferência falhou para: ' + failed.join(', ') + '. Use "Desfazer salas simultâneas".' }
-        : { kind: 'ok', text: 'Pronto: sala simultânea de ' + items.length + ' aula(s) gravada e conferida relendo do EduPage.' };
+        : { kind: 'ok', text: 'Pronto: sala simultânea de ' + targets.length + ' aula(s) gravada e conferida relendo do EduPage.' };
       if (!failed.length) { const msg = S.message; await planLessons(); S.message = msg; }
     } catch (e) {
       S.message = { kind: 'error', text: 'Parou com erro: ' + e.message + '. Use "Desfazer salas simultâneas".' };
@@ -3151,6 +3290,17 @@
       return { cur: r.cur, subjectId: r.subjectId, lessons: r.lessons, labels: r.labels, target: r.oldBlocks };
     }), { action: 'lesson-blocks-from-previous', source: S.prevXml.source, done: function () { S.prevChoices = {}; },
       okText: ' aula(s) com os blocos/carga do horário anterior, conferidas relendo do EduPage.' });
+  }
+
+  /** Existing lessons ticked for "Ajustar" in Criar aulas. */
+  function reblockPicked() {
+    return S.lessonPlan ? S.lessonPlan.toReblock.filter(function (r) { return S.reblockPick[r.key]; }) : [];
+  }
+
+  /** Confirmed (Criar aulas → "Ajustar"): existing lessons to the planned blocks (manual "Blocos…" or column D). */
+  function applyReblockLessons() {
+    return applyReblock(reblockPicked(), { action: 'lesson-blocks-from-plan', source: 'Criar aulas (planilha + Blocos…)',
+      done: function () {}, okText: ' aula(s) existente(s) com os blocos planejados, conferidas relendo do EduPage.' });
   }
 
   /**
@@ -4054,7 +4204,7 @@
           applyPrefs: applyPreferences, undoPrefs: undoPreferences,
           createLessons: applyCreateLessons, undoLessons: undoCreateLessons,
           lessonRooms: applyLessonRooms, undoLessonRooms: undoLessonRooms,
-          prevBlocks: applyPrevBlocks, prevAdds: applyPrevAdds, undoPrevBlocks: undoPrevBlocks, discardPrevBackup: discardPrevBackup,
+          prevBlocks: applyPrevBlocks, prevAdds: applyPrevAdds, reblockLessons: applyReblockLessons, undoPrevBlocks: undoPrevBlocks, discardPrevBackup: discardPrevBackup,
           meetingDocente: function () { return applyMeeting('docente'); }, meetingEnsino: function () { return applyMeeting('ensino'); },
           undoMeetingDocente: function () { return undoMeeting('docente'); }, undoMeetingEnsino: function () { return undoMeeting('ensino'); }
         }[pending && pending.kind];
@@ -4116,12 +4266,16 @@
         S.message = null;
         return planLessons();
       case 'createLessons':
-        return ask('createLessons', 'Criar ' + S.lessonPlan.toCreate.length + ' aula(s) (com cartões não alocados) no horário "' +
+        return ask('createLessons', 'Criar ' + S.lessonPlan.toCreateLessons + ' aula(s) (com cartões não alocados) no horário "' +
           S.docName + '" (' + S.ttgpid + ')? A lista vai num arquivo de auditoria.');
       case 'undoLessons':
         return ask('undoLessons', 'Apagar as ' + S.createdLessons.lessons.length + ' aula(s) criadas agora, com seus cartões?');
+      case 'reblockLessons':
+        return ask('reblockLessons', 'Ajustar ' + reblockPicked().length + ' aula(s) existente(s) de "' + S.docName + '" (' + S.ttgpid + ') aos blocos planejados (' +
+          reblockPicked().map(function (r) { return r.cur + ' ' + r.labels.join('+') + ': ' + r.have + ' → ' + blocksLabel(r.target); }).join('; ') +
+          ')? Pode criar ou remover aulas quando os tamanhos mudam. Um backup é baixado antes; "Desfazer trocas" volta.');
       case 'lessonRooms':
-        return ask('lessonRooms', 'Gravar a sala simultânea em ' + S.lessonPlan.toUpdateRooms.length + ' aula(s) existente(s) de "' +
+        return ask('lessonRooms', 'Gravar a sala simultânea em ' + S.lessonPlan.toUpdateRoomLessons + ' aula(s) existente(s) de "' +
           S.docName + '"? A sala da disciplina continua no 1º espaço; um backup é baixado antes.');
       case 'undoLessonRooms':
         return ask('undoLessonRooms', 'Restaurar as salas de antes em ' + S.lessonRoomsBackup.lessons.length + ' aula(s)?');
@@ -4174,6 +4328,10 @@
           ' aula(s))? As aulas ficam como estão; o arquivo de backup baixado continua com o estado de antes.' +
           (S.prevBackups.length > 1 ? ' As trocas mais antigas das mesmas aulas podem deixar de poder ser desfeitas.' : ''),
           prevLast().id);
+      case 'openBlockResolver':
+        return openBlockResolver();
+      case 'blockResolverApply':
+        return applyBlockResolver();
       case 'lessonIssuesCopy':
         return copyText(S.lessonPlan ? S.lessonPlan.issues.concat(S.lessonPlan.info).join('\n') : '', 'Relatório copiado.');
       case 'openResolver':
@@ -4184,7 +4342,7 @@
         return applyResolver();
       case 'clearManual':
         ensureManualMap();
-        S.manualMap = { subjects: {}, rooms: {}, lessons: S.manualMap.lessons || {} };
+        S.manualMap = { subjects: {}, rooms: {}, lessons: S.manualMap.lessons || {}, blocks: S.manualMap.blocks || {} };
         saveManualMap();
         return planSubjectRooms();
       case 'issuesCopy':
@@ -4334,7 +4492,7 @@
     }
     if (id === 'meetings' && Object.keys(S.meetingPlans).length) { const n = Object.keys(S.meetingPlans).filter(function (k) { return S.meetingPlans[k] && S.meetingPlans[k].changes.length; }).length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'prev' && S.prevPlan) { const n = prevToSwitch().length; return [n || '✓', n ? 'warn' : 'ok']; }
-    if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreate.length + S.lessonPlan.toUpdateRooms.length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreateLessons + S.lessonPlan.toUpdateRoomLessons + reblockPicked().length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
       const p = S.subjectRoomPlan;
       const n = p.toUpdate.length;
@@ -4635,7 +4793,7 @@
   function renderLessons() {
     const sem = docSemester(S.docName);
     add(UI.body, el('p', 'lede', 'Uma aula por disciplina × turma/grupo do ' + (sem ? sem + 'º' : '?') +
-      ' semestre: 1 cartão de (total − EAD) períodos, professor do S' + (sem || '?') + ', salas da disciplina + sala simultânea (quando houver). O gerador aloca os cartões.'));
+      ' semestre: períodos presenciais em blocos (até 3 juntos, mais = metade/metade; ajuste em "Blocos…"), professor do S' + (sem || '?') + ', salas da disciplina + sala simultânea (quando houver). O gerador aloca os cartões.'));
     const chips = !S.csv ? [] : (S.csv.files ? S.csv.files.map(function (f) { return shortFile(f.source) + ' · ' + f.total; })
       : [shortFile(S.csv.source) + ' · ' + S.csv.total]);
     add(UI.body, picker('fileDist', 'Escolher CSVs de distribuição…', chips),
@@ -4692,7 +4850,7 @@
       fold('Aulas', p.items.length, function (c) {
         c.appendChild(table(['Disciplina', 'Turma', 'Professor', 'Dur.', ''], p.items.map(function (it) {
           return { cls: it.existingId ? 'mute' : null, cells: [{ text: it.subjectShort, cls: 'k' }, it.groupLabels.join(' + '),
-            it.teacherNames.join(' + ') || '—', String(it.duration),
+            it.teacherNames.join(' + ') || '—', blocksLabel(it.blocks) + (it.blocksManual ? '*' : ''),
             { node: el('span', 'tag' + (it.existingId ? '' : ' new'), it.existingId ? 'existe' : (it.joint ? 'conjunta'
               : it.coTeaching ? 'co-docência' : it.split ? 'grupo' : it.part ? 'parte ' + it.part : 'nova')) }] };
         }), ['27%', '26%', '25%', '8%', '14%']));
@@ -4704,14 +4862,56 @@
         ['Avisos', p.info]
       ]));
     add(UI.body, p.toCreate.length
-      ? button('Criar ' + p.toCreate.length + ' aula(s)', 'createLessons', 'primary', locked())
+      ? button('Criar ' + p.toCreateLessons + ' aula(s)', 'createLessons', 'primary', locked())
       : el('div', 'done', '✓ Todas as aulas da planilha já existem'));
+    if (p.toReblock.length) {
+      // Ticks update S.reblockPick and the button in place (a re-render would close the fold).
+      const blocked = locked() || !!prevFailed();
+      const go = button('', 'reblockLessons', p.toCreate.length ? 'secondary' : 'primary', true);
+      const checks = [];
+      const sync = function () {
+        const n = reblockPicked().length;
+        go.textContent = n ? 'Ajustar ' + n + ' aula(s) existente(s) aos blocos' : 'Marque as aulas existentes a ajustar';
+        go.disabled = blocked || !n;
+      };
+      const setAll = function (fn) {
+        p.toReblock.forEach(function (r, i) { S.reblockPick[r.key] = fn(r); checks[i].checked = S.reblockPick[r.key]; });
+        sync();
+      };
+      add(UI.body,
+        fold('Aulas existentes com blocos diferentes', p.toReblock.length, function (c) {
+          c.appendChild(el('p', 'lede', 'Já criadas com outra divisão. Vêm marcadas as que você mudou em "Blocos…" (*) e as que mudaram de carga ' +
+            '(ex.: coluna D pres./semi-pres.); a divisão padrão só muda se você marcar. "anterior" = você trocou para o horário anterior; não vem marcada.'));
+          const bulk = el('div', 'links');
+          [['Todas', function () { return true; }], ['Só manuais e carga', function (r) { return (r.manual || r.loadChange) && !r.fromPrev; }],
+            ['Nenhuma', function () { return false; }]].forEach(function (b) {
+            const btn = el('button', 'link', b[0]);
+            btn.type = 'button';
+            btn.addEventListener('click', function () { setAll(b[1]); });
+            bulk.appendChild(btn);
+          });
+          c.appendChild(bulk);
+          c.appendChild(table(['', 'Disciplina', 'Turma', 'Atual', 'Planejado'], p.toReblock.map(function (r) {
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.checked = !!S.reblockPick[r.key];
+            cb.setAttribute('aria-label', 'Ajustar ' + r.cur + ' ' + r.labels.join(' + '));
+            cb.addEventListener('change', function () { S.reblockPick[r.key] = cb.checked; sync(); });
+            checks.push(cb);
+            return { cells: [{ node: cb }, { text: r.cur + (r.fromPrev ? ' · anterior' : ''), cls: 'k' }, r.labels.join(' + '), { node: blockPill(r.have, 'new') },
+              { node: blockPill(blocksLabel(r.target) + (r.manual ? '*' : ''), 'old') }] };
+          }), ['7%', '41%', '24%', '14%', '14%']));
+        }, p.toReblock.some(function (r) { return S.reblockPick[r.key]; })),
+        go);
+      sync();
+    }
     if (p.toUpdateRooms.length) {
-      add(UI.body, button('Gravar sala simultânea em ' + p.toUpdateRooms.length + ' aula(s) existente(s)', 'lessonRooms',
+      add(UI.body, button('Gravar sala simultânea em ' + p.toUpdateRoomLessons + ' aula(s) existente(s)', 'lessonRooms',
         p.toCreate.length ? 'secondary' : 'primary', locked()));
     }
     add(UI.body, links([
       ['Comparar de novo', 'planLessons', null, locked()],
+      p.blockRows.length ? ['Blocos…' + (p.manualBlocks ? ' (' + p.manualBlocks + ' manuais)' : ''), 'openBlockResolver', null, locked()] : null,
       (p.issues.length || p.info.length) ? ['Copiar relatório', 'lessonIssuesCopy'] : null,
       S.createdLessons ? ['Desfazer criação', 'undoLessons', 'danger', locked()] : null,
       S.lessonRoomsBackup ? ['Desfazer salas simultâneas', 'undoLessonRooms', 'danger', locked()] : null,
@@ -5161,6 +5361,89 @@
     return planLessons();
   }
 
+  /**
+   * Modal "Blocos por disciplina": one select per discipline × number of periods with every cut
+   * into blocks of at most MAX_DURATION. Choosing the default removes the manual entry. Choices
+   * persist per timetable (manual map, bucket `blocks`) and only reach EduPage through "Criar aulas".
+   */
+  function openBlockResolver() {
+    const p = S.lessonPlan;
+    if (!p) return;
+    closeResolver();
+    const overlay = el('div', 'overlay');
+    overlay.id = 'resolver';
+    const box = el('div', 'modal');
+    const head = el('div', 'mh');
+    head.appendChild(el('h3', null, 'Blocos por disciplina'));
+    const x = button('×', 'resolverClose', 'icon');
+    x.title = 'Fechar';
+    head.appendChild(x);
+    box.appendChild(head);
+    const body = el('div', 'mb');
+    body.appendChild(el('p', 'lede', 'Como os períodos presenciais viram cartões. Padrão: até ' + DEFAULT_BLOCK_MAX +
+      ' períodos juntos; mais que isso, metade/metade. Blocos iguais = uma aula com N cartões; tamanhos diferentes (3+2) = ' +
+      'uma aula por tamanho. Aulas que já existem só mudam pelo botão "Ajustar" (as que você mudar aqui vêm marcadas). As escolhas ficam salvas para "' + S.docName + '".'));
+    const filter = document.createElement('input');
+    filter.type = 'search';
+    filter.placeholder = 'Filtrar disciplina…';
+    body.appendChild(filter);
+    const lines = [];
+    const rowsSorted = p.blockRows.slice().sort(function (a, b) {
+      return (b.manual - a.manual) || a.subjectName.localeCompare(b.subjectName);
+    });
+    rowsSorted.forEach(function (r) {
+      const line = el('div', 'rrow');
+      const lab = el('div', 'rlabel', r.subjectName);
+      lab.appendChild(el('small', null, r.periods + ' períodos · ' + r.groups.join(' · ')));
+      line.appendChild(lab);
+      const sel = document.createElement('select');
+      sel.setAttribute('data-key', r.key);
+      sel.setAttribute('data-default', r.defaultLabel);
+      r.options.forEach(function (o) { sel.appendChild(new Option(o + (o === r.defaultLabel ? ' (padrão)' : ''), o)); });
+      sel.value = r.choice;
+      sel.setAttribute('data-initial', r.choice);
+      if (r.manual) sel.className = 'sugg';
+      line.appendChild(sel);
+      line.setAttribute('data-name', normalizeText(r.subjectName));
+      lines.push(line);
+      body.appendChild(line);
+    });
+    filter.addEventListener('input', function () {
+      const q = normalizeText(filter.value);
+      lines.forEach(function (l) { l.style.display = !q || l.getAttribute('data-name').indexOf(q) !== -1 ? '' : 'none'; });
+    });
+    box.appendChild(body);
+    const foot = el('div', 'mf');
+    foot.appendChild(button('Cancelar', 'resolverClose', 'ghost'));
+    const ok = button('Aplicar', 'blockResolverApply', 'primary');
+    ok.style.width = 'auto';
+    foot.appendChild(ok);
+    box.appendChild(foot);
+    overlay.appendChild(box);
+    overlay.addEventListener('click', function (ev) { if (ev.target === overlay) closeResolver(); });
+    UI.shadow.appendChild(overlay);
+    S.resolverOpen = true;
+  }
+
+  /** Save the block selects (default = no manual entry), persist and re-plan. */
+  async function applyBlockResolver() {
+    const sels = UI.shadow.querySelectorAll('#resolver select');
+    const touched = {};
+    Array.prototype.forEach.call(sels, function (sel) {
+      const key = sel.getAttribute('data-key');
+      // Changed in this opening (also back to the default): tick its existing lessons in "Ajustar".
+      if (sel.value !== sel.getAttribute('data-initial')) touched[key] = true;
+      if (sel.value && sel.value !== sel.getAttribute('data-default')) S.manualMap.blocks[key] = sel.value;
+      else delete S.manualMap.blocks[key];
+    });
+    saveManualMap();
+    closeResolver();
+    await planLessons();
+    if (!S.lessonPlan) return;
+    S.lessonPlan.toReblock.forEach(function (r) { if (touched[r.blockKey]) S.reblockPick[r.key] = true; });
+    return render();
+  }
+
   // ---------------------------------------------------------------- resolver modal
 
   /**
@@ -5324,6 +5607,10 @@
       reportJson: reportJson,
       parseDistribution: parseDistribution,
       semiPresentialSplit: semiPresentialSplit,
+      defaultBlocks: defaultBlocks,
+      blockPartitions: blockPartitions,
+      parseBlocks: parseBlocks,
+      blockLessons: blockLessons,
       subjectShort: subjectShort,
       turmaPrefix: turmaPrefix,
       parseRooms: parseRooms,
