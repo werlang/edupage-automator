@@ -9,8 +9,8 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc. · Preferências · Aulas · Reuniões · Anterior). Each tab is
- * file → numbers → one primary action; lists and warnings are collapsed; confirmations and
+ * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc. · Preferências · Tempo livre em lote · Aulas · Reuniões · Anterior). Each tab is
+ * file or selection → preview → one primary action; lists and warnings are collapsed; confirmations and
  * messages live in the footer. Loading a file runs the read-only comparison automatically.
  *
  * Tools
@@ -80,7 +80,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.28.1';
+  const VERSION = '1.29.2';
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   /** Fields re-read to prove that only `timeoff` changed. */
   const TEACHER_FIELDS = ['id', 'firstname', 'lastname', 'name', 'short', 'color', 'timeoff',
@@ -3644,6 +3644,202 @@
   }
 
 
+  // ---------------------------------------------------------------- tempo livre em lote
+
+  const BULK_TIMEOFF_TYPES = { subjects: 'Disciplina', teachers: 'Professor', classrooms: 'Sala' };
+  const BULK_TIMEOFF_FIELDS = {
+    subjects: ['id', 'name', 'short', 'timeoff'],
+    teachers: ['id', 'name', 'short', 'timeoff'],
+    classrooms: ['id', 'name', 'short', 'timeoff']
+  };
+  const BULK_PERIODS = Array.from({ length: 18 }, function (_, i) {
+    const shift = Math.floor(i / 6);
+    return { number: i + 1, label: ['M', 'T', 'N'][shift] + (i % 6 + (shift === 2 ? 0 : 1)) };
+  });
+  const BULK_TIMEOFF_MODES = {
+    '1': 'Liberar períodos marcados', '0': 'Bloquear períodos marcados', only: 'Disponível apenas nos períodos marcados'
+  };
+  const bulkTimeoff = {
+    entities: null, query: '', type: '', selected: new Set(), slots: new Set(), value: '1', plan: null, backup: null
+  };
+
+  /** Expand trailing days and periods using the editor's last-value rule. */
+  function expandBulkTimeoff(timeoff) {
+    const isGrid = function (days) {
+      return Array.isArray(days) && days.length > 0 && days.length <= WEEKDAYS.length &&
+        days.every(function (day) { return typeof day === 'string' && /^[01?OD]{1,19}$/.test(day); });
+    };
+    if (!Array.isArray(timeoff) || !timeoff.length || !timeoff.every(function (weeks) {
+      return Array.isArray(weeks) && weeks.length > 0 && weeks.every(isGrid);
+    })) return null;
+    return timeoff.map(function (weeks) {
+      return weeks.map(function (days) {
+        return WEEKDAYS.map(function (_, index) {
+          const day = days[Math.min(index, days.length - 1)];
+          return day.padEnd(19, day.slice(-1));
+        });
+      });
+    });
+  }
+
+  /** Normalize server compression across terms and weeks for semantic comparison. */
+  function canonicalBulkTimeoff(timeoff) {
+    const expanded = expandBulkTimeoff(timeoff);
+    if (!expanded) return null;
+    const trimTrailing = function (values, separator) {
+      while (values.length > 1 && values.at(-1) === values.at(-2)) values.pop();
+      return values.join(separator);
+    };
+    return trimTrailing(expanded.map(function (weeks) {
+      return trimTrailing(weeks.map(function (days) {
+        return days.map(function (day) { return day.slice(1); }).join(',');
+      }), ';');
+    }), '|');
+  }
+
+  /** Compare the actual periods, excluding the unused first character. */
+  function sameBulkTimeoff(a, b) {
+    const first = canonicalBulkTimeoff(a);
+    return first !== null && first === canonicalBulkTimeoff(b);
+  }
+
+  /** Match names and abbreviations with a case-insensitive regex. */
+  function matchBulkEntities(entities, query, type, selected) {
+    const pattern = new RegExp(query, 'i');
+    return entities.filter(function (row) {
+      return (!type || row.table === type) && !selected.has(row.key) &&
+        (pattern.test(row.name || '') || pattern.test(row.short || ''));
+    });
+  }
+
+  /** Read the three catalog tables and identify rows by table and ID. */
+  async function fetchBulkEntities() {
+    const tables = await fetchTables(BULK_TIMEOFF_FIELDS);
+    return Object.keys(BULK_TIMEOFF_TYPES).flatMap(function (table) {
+      if (!tables[table]) throw new Error('O EduPage não retornou a tabela ' + table + '.');
+      return tables[table].map(function (row) {
+        return { table: table, id: row.id, key: table + ':' + row.id, name: row.name, short: row.short, timeoff: row.timeoff };
+      });
+    });
+  }
+
+  /** Display both a name and an abbreviation when they differ. */
+  function bulkEntityLabel(row) {
+    const name = row.name || row.short || row.id;
+    return BULK_TIMEOFF_TYPES[row.table] + ' · ' + name + (row.short && row.short !== name ? ' (' + row.short + ')' : '');
+  }
+
+  /** Build the per-entity diff for partial edits or exclusive availability. */
+  function planBulkTimeoff(entities, selected, slots, value) {
+    const items = [], issues = [];
+    const changesBySlot = WEEKDAYS.flatMap(function (_, day) {
+      return BULK_PERIODS.flatMap(function (period) {
+        const marked = slots.has(day + ':' + period.number);
+        if (!marked && value !== 'only') return [];
+        return [{ day: day, period: period.number, label: period.label, value: value === 'only' ? (marked ? '1' : '0') : value }];
+      });
+    });
+    selected.forEach(function (key) {
+      const row = entities.get(key);
+      if (!row) { issues.push('Cadastro ausente: ' + key); return; }
+      const expanded = expandBulkTimeoff(row.timeoff);
+      if (!expanded) { issues.push(bulkEntityLabel(row) + ' tem uma grade de tempo livre em formato desconhecido.'); return; }
+      const grids = expanded.flat();
+      const changes = changesBySlot.filter(function (slot) {
+        return grids.some(function (days) { return days[slot.day][slot.period] !== slot.value; });
+      });
+      if (!changes.length) return;
+      const after = expanded.map(function (weeks) {
+        return weeks.map(function (days) {
+          const grid = days.map(function (day) { return day.split(''); });
+          changes.forEach(function (slot) { grid[slot.day][slot.period] = slot.value; });
+          return grid.map(function (day) { return day.join(''); });
+        });
+      });
+      items.push(Object.assign({}, row, { before: row.timeoff, after: after, slots: changes }));
+    });
+    return { items: items, issues: issues, value: value };
+  }
+
+  /** Read a fresh catalog and optionally produce the exact changes for review. */
+  async function readBulkTimeoff(preview) {
+    if (locked()) return;
+    S.busy = true;
+    S.message = null;
+    bulkTimeoff.plan = null;
+    render();
+    try {
+      const entities = await fetchBulkEntities();
+      const byKey = new Map(entities.map(function (row) { return [row.key, row]; }));
+      bulkTimeoff.entities = entities.sort(function (a, b) { return bulkEntityLabel(a).localeCompare(bulkEntityLabel(b), 'pt-BR'); });
+      if (preview) {
+        bulkTimeoff.plan = planBulkTimeoff(byKey, bulkTimeoff.selected, bulkTimeoff.slots, bulkTimeoff.value);
+      } else {
+        bulkTimeoff.selected.forEach(function (key) { if (!byKey.has(key)) bulkTimeoff.selected.delete(key); });
+      }
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao ler o tempo livre: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Apply a confirmed plan or restore the backup, with re-read and conflict checks. */
+  async function writeBulkTimeoff(items, undo) {
+    S.busy = true;
+    S.message = null;
+    bulkTimeoff.plan = null;
+    render();
+    const source = undo ? 'after' : 'before', target = undo ? 'before' : 'after';
+    try {
+      const current = new Map((await fetchBulkEntities()).map(function (row) { return [row.key, row]; }));
+      const pending = items.filter(function (item) {
+        const row = current.get(item.key);
+        if (undo && row && sameBulkTimeoff(row.timeoff, item[target])) return false;
+        if (!row || !sameBulkTimeoff(row.timeoff, item[source])) {
+          throw new Error('O cadastro mudou desde a revisão: ' + bulkEntityLabel(item) + '.');
+        }
+        return true;
+      });
+      if (!undo) {
+        const backup = { at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName, items: items };
+        downloadJson('audit-tempo-livre-lote-before-' + fileStamp() + '.json', backup);
+        bulkTimeoff.backup = backup;
+      }
+      if (pending.some(function (item) { return item.table === 'teachers'; })) S.prefPlan = null;
+      for (const table of Object.keys(BULK_TIMEOFF_TYPES)) {
+        const rows = pending.filter(function (item) { return item.table === table; })
+          .map(function (item) { return { id: item.id, timeoff: item[target] }; });
+        for (let i = 0; i < rows.length; i += CHUNK) {
+          await send({ op: 'update', data: { table: table, rows: rows.slice(i, i + CHUNK) } });
+        }
+      }
+      const now = new Map((await fetchBulkEntities()).map(function (row) { return [row.key, row]; }));
+      const failed = [];
+      items.forEach(function (item) {
+        const row = now.get(item.key);
+        const verifyOk = !!row && sameBulkTimeoff(row.timeoff, item[target]);
+        if (!verifyOk) failed.push(bulkEntityLabel(item));
+        S.audit.push({ at: new Date().toISOString(), ttgpid: S.ttgpid, doc: S.docName, action: undo ? 'undo-bulk-timeoff' : 'bulk-timeoff',
+          table: item.table, id: item.id, name: item.name, before: current.get(item.key)?.timeoff, after: row?.timeoff, verifyOk: verifyOk });
+      });
+      S.teachers = S.teachers.map(function (row) {
+        const fresh = now.get('teachers:' + row.id);
+        return fresh ? Object.assign({}, row, { timeoff: fresh.timeoff }) : row;
+      });
+      if (!failed.length && undo) bulkTimeoff.backup = null;
+      S.message = failed.length
+        ? { kind: 'error', text: 'A conferência falhou para: ' + failed.join(', ') + '.' }
+        : { kind: 'ok', text: 'Tempo livre ' + (undo ? 'restaurado' : 'gravado') + ' e conferido em ' + items.length + ' cadastro(s).' };
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Tempo livre em lote: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
   // ---------------------------------------------------------------- reuniões (docente, ensino)
 
   /**
@@ -3972,6 +4168,7 @@
   const TABS = [
     { id: 'teachers', label: 'Disponibilidade', group: 'profs' },
     { id: 'prefs', label: 'Preferências', group: 'profs' },
+    { id: 'bulkTimeoff', label: 'Tempo livre em lote', group: 'profs' },
     { id: 'subjects', label: 'Disciplinas', group: 'cad' },
     { id: 'rooms', label: 'Salas', group: 'cad' },
     { id: 'subjectRooms', label: 'Salas × Disciplinas', group: 'cad' },
@@ -4016,6 +4213,21 @@
     '.grp:focus-visible,.tab:focus-visible{outline:2px solid #3b82f6;outline-offset:1px}',
     '.badge{font-size:10.5px;min-width:17px;padding:0 5px;border-radius:99px;background:#1f2937;color:#cbd5e1;text-align:center}',
     '.badge.warn{background:#78350f;color:#fde68a}.badge.ok{background:#052e16;color:#86efac}',
+    '.bulk-search{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}',
+    '.bulk-field,.bulk-review{display:grid;gap:5px;min-width:0}',
+    '.bulk-field:has(select[multiple]){grid-template-rows:auto 1fr}',
+    '.bulk-input{width:100%;min-width:0;border:1px solid #334155;border-radius:6px;background:#0c1421;color:#e5e7eb;padding:5px;font:inherit;color-scheme:dark}',
+    '.bulk-input[multiple]{height:132px}',
+    '.bulk-input option{padding:3px}',
+    '.bulk-input:focus-visible,.bulk-grid input:focus-visible{outline:2px solid #93c5fd;outline-offset:1px}',
+    '.bulk-note{color:#9ca3af}.bulk-note.error{color:#fcd34d}.bulk-note:empty{display:none}',
+    '.bulk-transfer{display:flex;flex-wrap:wrap;gap:6px}.bulk-transfer button{width:auto}',
+    '.bulk-grid{width:100%;border-collapse:collapse;text-align:center}',
+    '.bulk-grid th,.bulk-grid td{padding:2px;border-bottom:1px solid #253042}',
+    '.bulk-grid tbody th{text-align:left;font-weight:500}',
+    '.bulk-grid label{display:inline-flex;align-items:center;gap:3px;cursor:pointer}',
+    '.bulk-grid input{width:16px;height:16px;margin:2px;vertical-align:middle;accent-color:#2563eb}',
+    '.bulk-review td{white-space:normal;overflow-wrap:anywhere}',
     '.body{padding:14px 14px 10px;overflow:auto;display:flex;flex-direction:column;gap:12px}',
     '.lede{margin:0;color:#9ca3af;font-size:12px}',
     '.file{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
@@ -4199,6 +4411,22 @@
       case 'refresh':
         S.message = null;
         return refresh();
+      case 'readBulkTimeoff':
+        return readBulkTimeoff(false);
+      case 'previewBulkTimeoff':
+        return readBulkTimeoff(true);
+      case 'applyBulkTimeoff': {
+        const plan = bulkTimeoff.plan;
+        if (locked() || !plan || plan.issues.length || !plan.items.length) return;
+        return ask('bulkTimeoff', 'Gravar as alterações da prévia em ' +
+          plan.items.length + ' cadastro(s) de "' + S.docName + '" (' + S.ttgpid + ')?', plan.items);
+      }
+      case 'undoBulkTimeoff': {
+        const backup = bulkTimeoff.backup;
+        if (locked() || !backup || backup.ttgpid !== S.ttgpid) return;
+        return ask('undoBulkTimeoff', 'Restaurar o tempo livre anterior de ' + backup.items.length + ' cadastro(s) de "' +
+          backup.doc + '"?', backup.items);
+      }
       case 'allAvailable':
         S.message = null;
         return askAllAvailable();
@@ -4209,6 +4437,8 @@
         S.confirm = null;
         const run = {
           apply: applyAllAvailable, undo: applyUndo,
+          bulkTimeoff: function (items) { return writeBulkTimeoff(items, false); },
+          undoBulkTimeoff: function (items) { return writeBulkTimeoff(items, true); },
           createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects,
           renameShorts: applyRenameShorts, undoRenameShorts: undoRenameShorts,
           createRooms: applyCreateRooms, undoRooms: undoCreateRooms,
@@ -4556,7 +4786,7 @@
     UI.tabs.appendChild(sub);
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings, prev: renderPrevious })[S.tab]();
+    ({ teachers: renderTeachers, bulkTimeoff: renderBulkTimeoff, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings, prev: renderPrevious })[S.tab]();
     renderFooter();
   }
 
@@ -4929,6 +5159,231 @@
       S.lessonRoomsBackup ? ['Desfazer salas simultâneas', 'undoLessonRooms', 'danger', locked()] : null,
       prevLast() ? [undoPrevLabel(), 'undoPrevBlocks', 'danger', locked()] : null
     ]));
+  }
+
+  /** Show a per-entity diff with the exact slots that will change. */
+  function renderBulkTimeoffPreview(plan) {
+    if (!plan) return null;
+    if (plan.issues.length) return el('div', 'callout', plan.issues.join(' · '));
+    if (!plan.items.length) return el('div', 'done', 'Os períodos escolhidos já estão configurados.');
+    const action = BULK_TIMEOFF_MODES[plan.value];
+    const section = el('div', 'bulk-review');
+    add(section, fold(action, plan.items.length, function (body) {
+      body.appendChild(table(['Cadastro', 'Períodos a alterar'], plan.items.map(function (item) {
+        const describe = function (value) {
+          return WEEKDAYS.flatMap(function (day, index) {
+            const periods = item.slots.filter(function (slot) { return slot.day === index && slot.value === value; });
+            return periods.length ? [day.slice(0, 3) + ' ' + periods.map(function (slot) { return slot.label; }).join(', ')] : [];
+          }).join(' · ');
+        };
+        const free = describe('1'), blocked = describe('0');
+        return { cells: [bulkEntityLabel(item), [free && 'Liberar ' + free, blocked && 'Bloquear ' + blocked].filter(Boolean).join(' / ')] };
+      }), ['55%', '45%']));
+    }, true), button('Gravar ' + plan.items.length + ' cadastro(s)', 'applyBulkTimeoff', 'primary', locked()));
+    return section;
+  }
+
+  /** Let the operator match, transfer and edit a single batch of weekly slots. */
+  function renderBulkTimeoff() {
+    const bulk = bulkTimeoff;
+    const disabled = locked();
+    if (!bulk.entities) {
+      add(UI.body, button('Carregar disciplinas, professores e salas', 'readBulkTimeoff', 'secondary', disabled));
+      return;
+    }
+
+    const search = el('div', 'bulk-search');
+    const queryLabel = el('label', 'bulk-field', 'Expressão regular');
+    const query = el('input', 'bulk-input');
+    query.type = 'text';
+    query.placeholder = 'Ex. ^(RD|RE)$';
+    query.value = bulk.query;
+    query.disabled = disabled;
+    queryLabel.appendChild(query);
+
+    const typeLabel = el('label', 'bulk-field', 'Tipo de cadastro');
+    const type = el('select', 'bulk-input');
+    [['', 'Todos'], ['subjects', 'Disciplinas'], ['teachers', 'Professores'], ['classrooms', 'Salas']].forEach(function (entry) {
+      const option = el('option', null, entry[1]);
+      option.value = entry[0];
+      type.appendChild(option);
+    });
+    type.value = bulk.type;
+    type.disabled = disabled;
+    typeLabel.appendChild(type);
+    add(search, queryLabel, typeLabel);
+
+    const note = el('div', 'bulk-note');
+    note.setAttribute('role', 'status');
+    const boxes = el('div', 'bulk-search');
+    const matchedLabel = el('label', 'bulk-field');
+    const matchedTitle = el('span', null, 'Encontrados');
+    const selectedLabel = el('label', 'bulk-field');
+    const selectedTitle = el('span', null, 'Selecionados');
+    const matched = el('select', 'bulk-input'), selected = el('select', 'bulk-input');
+    [matched, selected].forEach(function (list) { list.multiple = true; list.size = 7; list.disabled = disabled; });
+    add(matchedLabel, matchedTitle, matched);
+    add(selectedLabel, selectedTitle, selected);
+    add(boxes, matchedLabel, selectedLabel);
+
+    const transfer = el('div', 'bulk-transfer');
+    const addPicked = el('button', 'secondary', 'Adicionar →');
+    const addAll = el('button', 'secondary', 'Adicionar todos →');
+    const removePicked = el('button', 'secondary', '← Remover');
+    add(transfer, addPicked, addAll, removePicked);
+
+    const grid = el('table', 'bulk-grid');
+    const cells = new Map();
+    const groups = [];
+
+    /** Keep each row and day control in sync with its cells. */
+    function updateGroupChecks() {
+      groups.forEach(function (group) {
+        const count = group.keys.filter(function (key) { return bulk.slots.has(key); }).length;
+        group.input.checked = count === group.keys.length;
+        group.input.indeterminate = count > 0 && count < group.keys.length;
+      });
+    }
+
+    /** Change the chosen cells together and invalidate the old preview once. */
+    function setSlots(keys, checked) {
+      keys.forEach(function (key) {
+        if (checked) bulk.slots.add(key);
+        else bulk.slots.delete(key);
+        cells.get(key).checked = checked;
+      });
+      updateGroupChecks();
+      invalidatePreview();
+    }
+
+    /** Create an accessible header toggle for a group of periods. */
+    function slotGroup(text, description, keys) {
+      const label = el('label');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.disabled = disabled;
+      input.setAttribute('aria-label', description);
+      input.addEventListener('change', function () { setSlots(keys, input.checked); });
+      groups.push({ input: input, keys: keys });
+      label.title = description;
+      add(label, input, el('span', null, text));
+      return label;
+    }
+
+    const header = el('thead');
+    const titles = el('tr');
+    titles.appendChild(el('th', null, 'Período'));
+    WEEKDAYS.forEach(function (day, index) {
+      const heading = el('th');
+      heading.scope = 'col';
+      heading.appendChild(slotGroup(day.slice(0, 3), 'Todos os períodos de ' + day,
+        BULK_PERIODS.map(function (period) { return index + ':' + period.number; })));
+      titles.appendChild(heading);
+    });
+    header.appendChild(titles);
+    const body = el('tbody');
+    BULK_PERIODS.forEach(function (period) {
+      const row = el('tr');
+      const heading = el('th');
+      heading.scope = 'row';
+      heading.appendChild(slotGroup(period.label, period.label + ' em todos os dias',
+        WEEKDAYS.map(function (_, index) { return index + ':' + period.number; })));
+      row.appendChild(heading);
+      WEEKDAYS.forEach(function (day, index) {
+        const cell = el('td');
+        const input = el('input');
+        const key = index + ':' + period.number;
+        input.type = 'checkbox';
+        input.setAttribute('aria-label', day + ' ' + period.label);
+        input.checked = bulk.slots.has(key);
+        input.disabled = disabled;
+        input.addEventListener('change', function () { setSlots([key], input.checked); });
+        cells.set(key, input);
+        cell.appendChild(input);
+        row.appendChild(cell);
+      });
+      body.appendChild(row);
+    });
+    updateGroupChecks();
+    add(grid, header, body);
+
+    const mode = el('select', 'bulk-input');
+    Object.entries(BULK_TIMEOFF_MODES).forEach(function (entry) {
+      const option = el('option', null, entry[1]);
+      option.value = entry[0];
+      mode.appendChild(option);
+    });
+    mode.value = bulk.value;
+    mode.disabled = disabled;
+    const modeLabel = el('label', 'bulk-field', 'Ação');
+    modeLabel.appendChild(mode);
+    const preview = button('Conferir alterações', 'previewBulkTimeoff', 'secondary');
+    const review = el('div');
+    add(review, renderBulkTimeoffPreview(bulk.plan));
+
+    function updateButtons() {
+      addPicked.disabled = disabled || !matched.selectedOptions.length;
+      addAll.disabled = disabled || !matched.options.length;
+      removePicked.disabled = disabled || !selected.selectedOptions.length;
+      preview.disabled = disabled || !bulk.selected.size || !bulk.slots.size;
+    }
+
+    function invalidatePreview() {
+      bulk.plan = null;
+      review.replaceChildren();
+      updateButtons();
+    }
+
+    function fillList(list, rows) {
+      list.replaceChildren(...rows.map(function (row) {
+        const option = el('option', null, bulkEntityLabel(row));
+        option.value = row.key;
+        option.title = option.textContent;
+        return option;
+      }));
+    }
+
+    function updateLists() {
+      let rows = [];
+      note.classList.remove('error');
+      try {
+        rows = matchBulkEntities(bulk.entities, bulk.query, bulk.type, bulk.selected);
+        note.textContent = rows.length ? '' : 'Nenhum cadastro disponível para esta busca.';
+        query.removeAttribute('aria-invalid');
+      } catch {
+        note.textContent = 'Expressão regular inválida.';
+        note.classList.add('error');
+        query.setAttribute('aria-invalid', 'true');
+      }
+      matchedTitle.textContent = 'Encontrados (' + rows.length + ')';
+      selectedTitle.textContent = 'Selecionados (' + bulk.selected.size + ')';
+      fillList(matched, rows);
+      fillList(selected, bulk.entities.filter(function (row) { return bulk.selected.has(row.key); }));
+      updateButtons();
+    }
+
+    function transferRows(options, intoBatch) {
+      Array.from(options).forEach(function (option) {
+        if (intoBatch) bulk.selected.add(option.value);
+        else bulk.selected.delete(option.value);
+      });
+      invalidatePreview();
+      updateLists();
+    }
+
+    query.addEventListener('input', function () { bulk.query = query.value; updateLists(); });
+    type.addEventListener('change', function () { bulk.type = type.value; updateLists(); });
+    matched.addEventListener('change', updateButtons);
+    selected.addEventListener('change', updateButtons);
+    addPicked.addEventListener('click', function () { transferRows(matched.selectedOptions, true); });
+    addAll.addEventListener('click', function () { transferRows(matched.options, true); });
+    removePicked.addEventListener('click', function () { transferRows(selected.selectedOptions, false); });
+    mode.addEventListener('change', function () { bulk.value = mode.value; invalidatePreview(); });
+    updateLists();
+
+    add(UI.body, search, note, boxes, transfer, el('div', 'lbl', 'Períodos a alterar em todas as semanas e etapas'), grid, modeLabel, preview, review,
+      links([['Reler cadastros', 'readBulkTimeoff', 'ghost', disabled]].concat(bulk.backup
+        ? [['Desfazer último lote', 'undoBulkTimeoff', 'danger', disabled]] : [])));
   }
 
   /** Tab "Reuniões": the two weekly meetings (subject + one locked lesson each). */

@@ -1036,3 +1036,111 @@ test('creating meeting subjects blocks every slot outside the meeting', async ()
     assert.deepEqual(timeoff, [[expected]]);
   }
 });
+
+test('bulk timeoff matches by name or abbreviation and applies a mixed batch with undo', async () => {
+  const db = doc([]);
+  const full = [[['1']]];
+  const existing = [[[...Array(4).fill('1'.repeat(19)), '1'.repeat(13) + '0' + '1'.repeat(5)]]];
+  Object.assign(db.teachers[0], { timeoff: full });
+  Object.assign(db.subjects[0], { timeoff: existing });
+  db.classrooms = [{ id: db.subjects[0].id, name: 'Laboratório', short: 'LAB', timeoff: full }];
+  const { I, calls } = loadPanel(db);
+  I.S.gsh = 'abcdef12';
+  I.S.docName = 'Fake 2027-1';
+  await I.onAction('readBulkTimeoff');
+  const bulk = I.bulkTimeoff;
+  const matches = I.matchBulkEntities(bulk.entities, 'cálculo|^ana$|^lab$', '', bulk.selected);
+  assert.equal(matches.length, 3);
+  assert.equal(I.matchBulkEntities(bulk.entities, '^lab$', 'classrooms', bulk.selected).length, 1);
+  assert.throws(() => I.matchBulkEntities(bulk.entities, '[', '', bulk.selected), { name: 'SyntaxError' });
+  matches.forEach((row) => bulk.selected.add(row.key));
+  assert.equal(I.matchBulkEntities(bulk.entities, '^lab$', '', bulk.selected).length, 0);
+
+  bulk.slots.add('1:5');
+  bulk.slots.add('4:18');
+  bulk.value = '0';
+  await I.onAction('previewBulkTimeoff');
+  assert.equal(bulk.plan.items.length, 3);
+  assert.equal(bulk.plan.items[0].slots.find((slot) => slot.period === 18).label, 'N5');
+  I.onAction('applyBulkTimeoff');
+  assert.equal(writes(calls), 0);
+  await I.onAction('confirm');
+  assert.equal(I.S.message.kind, 'ok', I.S.message.text);
+  for (const row of [db.subjects[0], db.teachers[0], db.classrooms[0]]) {
+    const days = row.timeoff[0][0];
+    assert.equal(days[1], '111110' + '1'.repeat(13));
+    assert.equal(days[4][18], '0');
+  }
+  assert.equal(db.subjects[0].timeoff[0][0][4][13], '0');
+  assert.equal(db.teachers[0].timeoff[0][0][4][13], '1');
+  assert.equal(db.teachers[1].timeoff, undefined);
+
+  I.onAction('undoBulkTimeoff');
+  await I.onAction('confirm');
+  assert.equal(I.S.message.kind, 'ok', I.S.message.text);
+  assert.deepEqual(db.subjects[0].timeoff, existing);
+  assert.deepEqual(db.teachers[0].timeoff, full);
+  assert.deepEqual(db.classrooms[0].timeoff, full);
+});
+
+test('bulk timeoff can restrict availability to selected slots and rejects stale or unknown grids', async () => {
+  const db = doc([]);
+  db.subjects[0].timeoff = [[['1']]];
+  const { I, calls } = loadPanel(db);
+  I.S.gsh = 'abcdef12';
+  await I.onAction('readBulkTimeoff');
+  const bulk = I.bulkTimeoff;
+  bulk.selected.add('subjects:s1');
+  bulk.slots.add('2:11');
+  bulk.slots.add('2:12');
+  bulk.value = 'only';
+  await I.onAction('previewBulkTimeoff');
+  const expected = Array(5).fill('1' + '0'.repeat(18));
+  expected[2] = '1' + '0'.repeat(10) + '11' + '0'.repeat(6);
+  assert.equal(JSON.stringify(bulk.plan.items[0].after), JSON.stringify([[expected]]));
+
+  db.subjects[0].timeoff = [[['0']]];
+  I.onAction('applyBulkTimeoff');
+  await I.onAction('confirm');
+  assert.match(I.S.message.text, /mudou desde a revisão/);
+  assert.equal(writes(calls), 0);
+
+  db.subjects[0].timeoff = [[['1', 'X']]];
+  await I.onAction('previewBulkTimeoff');
+  assert.match(bulk.plan.issues[0], /formato desconhecido/);
+  I.onAction('applyBulkTimeoff');
+  assert.equal(I.S.confirm, null);
+  assert.equal(writes(calls), 0);
+});
+
+test('bulk timeoff preserves compact day defaults and other weeks, and accepts a compressed response', async () => {
+  const db = doc([]);
+  const before = [[['1', '10?', '1D'], ['1O']]];
+  db.teachers[0].timeoff = before;
+  const { I } = loadPanel(db, {
+    before(desc) {
+      if (desc.op !== 'fetch' || db.teachers[0].timeoff === before) return;
+      // Mimic the server compressing repeated trailing periods and days.
+      const compress = (values) => {
+        const array = [...values].map((value) => Array.isArray(value) ? compress(value) : value);
+        while (array.length > 1 && JSON.stringify(array.at(-1)) === JSON.stringify(array.at(-2))) array.pop();
+        return typeof values === 'string' ? array.join('') : array;
+      };
+      db.teachers[0].timeoff = compress(db.teachers[0].timeoff.map((weeks) =>
+        weeks.map((days) => days.map(compress))));
+    }
+  });
+  I.S.gsh = 'abcdef12';
+  await I.onAction('readBulkTimeoff');
+  I.bulkTimeoff.selected.add('teachers:t1');
+  I.bulkTimeoff.slots.add('3:17');
+  await I.onAction('previewBulkTimeoff');
+  const { after } = I.bulkTimeoff.plan.items[0];
+  assert.equal(after[0][0][1], '10' + '?'.repeat(17));
+  assert.equal(after[0][0][4], '1' + 'D'.repeat(18));
+  assert.equal(after[0][0][3], '1' + 'D'.repeat(16) + '1D');
+  assert.equal(after[0][1][3], '1' + 'O'.repeat(16) + '1O');
+  I.onAction('applyBulkTimeoff');
+  await I.onAction('confirm');
+  assert.equal(I.S.message.kind, 'ok', I.S.message.text);
+});
