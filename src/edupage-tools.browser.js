@@ -9,7 +9,7 @@
  * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
- * Layout: one tab per tool (Professores · Disciplinas · Salas · Salas × Disc. · Preferências · Tempo livre em lote · Aulas · Reuniões · Anterior). Each tab is
+ * Layout: one tab per tool, including Aulas → Atendimentos (CSV do formulário ou grade manual). Each tab is
  * file or selection → preview → one primary action; lists and warnings are collapsed; confirmations and
  * messages live in the footer. Loading a file runs the read-only comparison automatically.
  *
@@ -60,6 +60,8 @@
  *    em blocos mudou, o operador escolhe manter ou voltar para a antiga → `update/add/remove lessons`
  *    (não troca: cartão alocado, ou aulas do par com professor/sala/termo diferentes). Relê o par antes de
  *    gravar; backup com progresso por bloco de envio; verify relendo o par inteiro; undo repetível.
+ * 10. Atendimentos: converte o CSV legado ou a seleção manual em cartões individuais de um período,
+ *     após conferir a grade, conflitos e atendimentos existentes.
  *
  * Safety (AGENTS.md §2)
  * ---------------------
@@ -80,7 +82,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.29.2';
+  const VERSION = '1.30.1';
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   /** Fields re-read to prove that only `timeoff` changed. */
   const TEACHER_FIELDS = ['id', 'firstname', 'lastname', 'name', 'short', 'color', 'timeoff',
@@ -130,6 +132,13 @@
     meetingPlans: {},
     meetingBackups: {},
     meetingData: null,
+    attendanceMode: 'csv',
+    attendanceFile: null,
+    attendanceInput: { csv: null, teacherId: '', slots: [], teacherOverrides: Object.create(null) },
+    attendanceData: null,
+    attendancePlan: null,
+    attendanceBackup: null,
+    attendanceMappingOpen: false,
     prevXml: null,
     prevPlan: null,
     prevChoices: {},
@@ -3840,6 +3849,553 @@
     }
   }
 
+  // ---------------------------------------------------------------- atendimentos
+
+  const ATTENDANCE_SUBJECT = { name: 'Atendimento', short: 'Atend' };
+  const ATTENDANCE_SUBJECT_SETTINGS = { constraints: { distributionlevel: SUBJECT_DISTRIBUTION } };
+  const ATTENDANCE_FIELDS = {
+    globals: ['tt_name'],
+    subjects: ['id', 'name', 'short', 'timeoff', 'constraints', 'metaclassroomids'],
+    teachers: ['id', 'name', 'firstname', 'lastname', 'short', 'email', 'timeoff'],
+    periods: ['period', 'short', 'starttime', 'endtime'],
+    lessons: PREV_LESSON_FIELDS,
+    cards: ['id', 'lessonid', 'period', 'days', 'weeks', 'classroomids', 'locked']
+  };
+
+  /** Normalize an hour from either the form or the live timetable to HH:MM. */
+  function attendanceClock(value) {
+    const match = String(value || '').trim().match(/^(\d{1,2}):([0-5]\d)(?::00)?$/);
+    return match && Number(match[1]) <= 23 ? match[1].padStart(2, '0') + ':' + match[2] : '';
+  }
+
+  /** Normalize the date formats used by the legacy Google Forms export. */
+  function attendanceTimestamp(value) {
+    const date = String(value || '').trim();
+    const br = date.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    const gmt = date.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2}):(\d{2})\s+([AP]M)\s+GMT([+-]\d+)$/i);
+    if (br) {
+      return Date.UTC(Number(br[3]), Number(br[2]) - 1, Number(br[1]), Number(br[4]), Number(br[5]), Number(br[6] || 0));
+    }
+    if (gmt) {
+      return Date.UTC(Number(gmt[1]), Number(gmt[2]) - 1, Number(gmt[3]),
+        Number(gmt[4]) % 12 + (gmt[7].toUpperCase() === 'PM' ? 12 : 0) - Number(gmt[8]), Number(gmt[5]), Number(gmt[6]));
+    }
+    return /^\d{4}-\d{2}-\d{2}[T ]/.test(date) ? Date.parse(date) : NaN;
+  }
+
+  /** Read the legacy Forms grid (one column per hour range, selected weekdays in each cell). */
+  function parseAttendanceCsv(text) {
+    const [header = [], ...rows] = parseCsv(text);
+    const keys = header.map(function (value) { return normalizeText(value).replace(/[^a-z0-9]+/g, ' ').trim(); });
+    const timestampIndex = keys.findIndex(function (key) { return /^(carimbo|timestamp|data(?: e)? hora)\b/.test(key); });
+    const emailIndex = keys.findIndex(function (key) { return /\b(e mail|email|usuario)\b/.test(key); });
+    const nameIndex = keys.findIndex(function (key) { return /^(nome( completo| (?:do )?professor)?|professor)$/.test(key); });
+    const columns = header.flatMap(function (value, column) {
+      const range = value.match(/(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})/);
+      const start = range && attendanceClock(range[1]), end = range && attendanceClock(range[2]);
+      return start && end && start < end ? [{ column: column, start: start, end: end }] : [];
+    });
+    const issues = [];
+    const invalidSlot = keys.some(function (key, column) {
+      return /^(manha|tarde|noite)\b/.test(key) && !columns.some(function (slot) { return slot.column === column; });
+    });
+    if (timestampIndex < 0 || emailIndex < 0 || !columns.length || invalidSlot) {
+      issues.push('CSV inválido: use o formulário de atendimentos com carimbo de data/hora, e-mail e colunas de horário (ex.: 07:30 - 08:15).');
+      return { answers: [], issues: issues, blocked: true };
+    }
+
+    const latest = new Map();
+    rows.forEach(function (row, index) {
+      if (!row.some(function (value) { return value.trim(); })) return;
+      const line = index + 2;
+      const email = String(row[emailIndex] || '').trim().toLowerCase();
+      const at = attendanceTimestamp(row[timestampIndex]);
+      if (!email || !Number.isFinite(at)) {
+        issues.push('Linha ' + line + ': e-mail ou carimbo de data/hora inválido.');
+        // An undated response for a known login cannot safely be ordered against another.
+        if (email) latest.set(email, { at: Infinity, invalid: true });
+        return;
+      }
+      if (latest.get(email)?.at > at) return;
+      latest.set(email, { line: line, email: email, at: at, name: String(row[nameIndex] || '').trim(), row: row });
+    });
+
+    const answers = Array.from(latest.values()).filter(function (answer) { return !answer.invalid; }).map(function (answer) {
+      const errors = [];
+      const slots = columns.flatMap(function (column) {
+        const cell = String(answer.row[column.column] || '').trim();
+        if (!cell) return [];
+        const parts = cell.split(/[,;\n]+/).map(function (value) {
+          return normalizeText(value).replace(/[- ]feira$/, '').replace(/\.$/, '');
+        }).filter(Boolean);
+        const days = parts.map(function (part) {
+          return WEEKDAYS.findIndex(function (label) {
+            const name = normalizeText(label);
+            return name === part || name.slice(0, 3) === part;
+          });
+        });
+        if (!days.length || days.includes(-1)) {
+          errors.push('dia inválido em ' + column.start + '–' + column.end + ' (' + cell + ')');
+          return [];
+        }
+        return days.map(function (day) { return { day: day, start: column.start, end: column.end }; });
+      });
+      return { line: answer.line, at: answer.at, email: answer.email, name: answer.name, slots: slots, errors: errors };
+    });
+    return { answers: answers, issues: issues, blocked: false };
+  }
+
+  /** Grid periods from the open timetable, excluding breaks and repeated period numbers. */
+  function attendancePeriods(data) {
+    const rows = (data.periods || []).filter(function (row) {
+      return Number.isInteger(Number(row.period)) && Number(row.period) >= 1 && Number(row.period) <= BULK_PERIODS.length;
+    });
+    return rows.filter(function (row) {
+      return rows.filter(function (other) { return Number(row.period) === Number(other.period); }).length === 1;
+    }).map(function (row) {
+      const number = Number(row.period);
+      return { number: number, label: row.short || BULK_PERIODS[number - 1].label,
+        starttime: attendanceClock(row.starttime), endtime: attendanceClock(row.endtime) };
+    }).sort(function (a, b) { return a.number - b.number; });
+  }
+
+  /** Resolve an operator choice, an exact address, or a unique EduPage name/short as a login. */
+  function attendanceTeacher(answer, teachers, overrides) {
+    if (overrides && Object.hasOwn(overrides, answer.email) && overrides[answer.email]) {
+      const teacher = teachers.find(function (row) { return String(row.id) === String(overrides[answer.email]); });
+      return teacher ? { teacher: teacher, how: 'seleção manual' } : { how: 'professor escolhido não encontrado' };
+    }
+    const exact = teachers.filter(function (teacher) { return normalizeText(teacher.email) === answer.email; });
+    if (exact.length) return exact.length === 1 ? { teacher: exact[0], how: '' } : { how: 'e-mail ambíguo' };
+    if (answer.name) return matchTeacher(answer.name, answer.email, teachers);
+    const login = matchKey(answer.email.split('@')[0]).replace(/ /g, '');
+    if (!login) return { how: 'nome de usuário inválido' };
+    const matching = teachers.filter(function (teacher) {
+      const tokens = nameTokens(teacher.name || (teacher.firstname || '') + ' ' + (teacher.lastname || ''));
+      const variants = [matchKey(teacher.short).replace(/ /g, ''), tokens.join('')];
+      tokens.forEach(function (first, i) {
+        tokens.slice(i + 1).forEach(function (last) { variants.push(first + last); });
+      });
+      return variants.includes(login);
+    });
+    return matching.length === 1 ? { teacher: matching[0], how: 'nome de usuário' }
+      : { how: matching.length ? 'nome de usuário ambíguo' : 'professor não encontrado' };
+  }
+
+  /** Resolve form requests as complete teacher rows, or one teacher's manual grid. */
+  function attendanceRequests(data, input, periods, issues, info, unmatched) {
+    const teachers = data.teachers || [];
+    if (!input.csv) {
+      if (!input.slots.length) return [];
+      const teacher = teachers.find(function (row) { return String(row.id) === String(input.teacherId); });
+      if (!teacher) { issues.push('Professor selecionado não encontrado no EduPage.'); return []; }
+      const slots = input.slots.map(function (key) {
+        const match = String(key).match(/^([0-4]):(\d+)$/);
+        const period = match && periods.find(function (p) { return p.number === Number(match[2]); });
+        return period ? { day: Number(match[1]), period: period } : null;
+      });
+      if (slots.includes(null)) {
+        issues.push('A seleção contém um período que não existe na grade atual.');
+        return [];
+      }
+      return [{ teacher: teacher, slots: slots }];
+    }
+
+    const latest = new Map();
+    input.csv.answers.forEach(function (answer) {
+      const resolved = attendanceTeacher(answer, teachers, input.teacherOverrides);
+      if (!resolved.teacher?.id) {
+        if (answer.slots.length || answer.errors.length) {
+          const label = (answer.name ? answer.name + ' · ' : '') + answer.email;
+          unmatched.push({ login: answer.email, label: label });
+          issues.push('Linha ' + answer.line + ' (' + label + '): ' + resolved.how + '.');
+        }
+        return;
+      }
+      const previous = latest.get(resolved.teacher.id);
+      if (!previous || answer.at > previous.answer.at || (answer.at === previous.answer.at && answer.line > previous.answer.line)) {
+        latest.set(resolved.teacher.id, { answer: answer, resolved: resolved });
+      }
+    });
+    return Array.from(latest.values()).flatMap(function (entry) {
+      const answer = entry.answer, teacher = entry.resolved.teacher;
+      const errors = answer.errors.slice();
+      const slots = answer.slots.map(function (slot) {
+        const matches = periods.filter(function (period) { return period.starttime === slot.start && period.endtime === slot.end; });
+        if (matches.length !== 1) {
+          const problem = 'horário ' + slot.start + '–' + slot.end + (matches.length ? ' ambíguo' : ' não encontrado');
+          if (!errors.includes(problem)) errors.push(problem);
+        }
+        return { day: slot.day, period: matches[0] };
+      });
+      if (errors.length) {
+        issues.push('Linha ' + answer.line + ' (' + answer.email + '): ' + errors.join('; ') + '.');
+        return [];
+      }
+      if (slots.length && entry.resolved.how && entry.resolved.how !== 'exato') {
+        info.push('Linha ' + answer.line + ': ' + answer.email + ' → ' + (teacher.name || teacher.short) + ' (' + entry.resolved.how + ').');
+      }
+      return [{ teacher: teacher, slots: slots }];
+    });
+  }
+
+  /** Resolve the attendance subject, allowing its established singular or plural spelling. */
+  function attendanceSubject(subjects, issues) {
+    const matches = subjects.filter(function (subject) { return /^atendimentos?$/.test(matchKey(subject.name)); });
+    if (matches.length === 1 && matches[0].id) return matches[0];
+    if (matches.length) issues.push('Mais de uma disciplina de Atendimento ou cadastro sem ID. Revise em Cadastros → Disciplinas.');
+    else if (subjects.some(function (subject) { return matchKey(subject.short) === matchKey(ATTENDANCE_SUBJECT.short); })) {
+      issues.push('A abreviação Atend já pertence a outra disciplina. Revise em Cadastros → Disciplinas.');
+    }
+    return null;
+  }
+
+  /** Index placed lessons by teacher/day/period and find attendance cards still unplaced. */
+  function attendanceOccupancy(data, subject) {
+    const lessons = new Map(data.lessons.map(function (lesson) { return [lesson.id, lesson]; }));
+    const occupied = new Map(), unplaced = new Set();
+    data.cards.forEach(function (card) {
+      const lesson = lessons.get(card.lessonid);
+      if (!lesson) return;
+      const period = Number(card.period);
+      const duration = Number(lesson.durationperiods) || 1;
+      (lesson.teacherids || []).filter(Boolean).forEach(function (teacherId) {
+        if (!period || !/^[01]{5}$/.test(card.days) || !card.days.includes('1')) {
+          if (lesson.subjectid === subject?.id) unplaced.add(teacherId);
+          return;
+        }
+        WEEKDAYS.forEach(function (_, day) {
+          if (card.days.charAt(day) !== '1') return;
+          for (let offset = 0; offset < duration && period + offset <= BULK_PERIODS.length; offset += 1) {
+            const key = teacherId + ':' + day + ':' + (period + offset);
+            if (!occupied.has(key)) occupied.set(key, []);
+            occupied.get(key).push({ lesson: lesson, card: card });
+          }
+        });
+      });
+    });
+    return { occupied: occupied, unplaced: unplaced };
+  }
+
+  /** Build the read-only preview and the exact operations, with references for server-generated IDs. */
+  function buildAttendancePlan(data, input) {
+    const issues = input.csv ? input.csv.issues.slice() : [];
+    const info = [], items = [], toCreate = [], existing = [], operations = [];
+    const p = { items: items, toCreate: toCreate, existing: existing, operations: operations, issues: issues, info: info,
+      subject: null, subjectToCreate: null, blocked: !!input.csv?.blocked, unmatched: [] };
+    if (p.blocked) return p;
+    const periods = attendancePeriods(data);
+    if (!['subjects', 'teachers', 'periods', 'lessons', 'cards'].every(function (key) { return Array.isArray(data[key]); }) || !periods.length) {
+      issues.push('O EduPage não forneceu os cadastros e a grade necessários para planejar atendimentos.');
+      p.blocked = true;
+      return p;
+    }
+    const beforeSubject = issues.length;
+    p.subject = attendanceSubject(data.subjects, issues);
+    if (issues.length > beforeSubject) { p.blocked = true; return p; }
+
+    const subjects = new Map(data.subjects.map(function (subject) { return [subject.id, subject]; }));
+    const occupancy = attendanceOccupancy(data, p.subject);
+    const seen = new Set();
+    attendanceRequests(data, input, periods, issues, info, p.unmatched).forEach(function (request) {
+      const teacher = request.teacher;
+      const availability = expandBulkTimeoff(teacher.timeoff);
+      request.slots.forEach(function (slot) {
+        const period = slot.period, key = teacher.id + ':' + slot.day + ':' + period.number;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const item = { teacherId: teacher.id, teacherName: teacher.name || teacher.short || teacher.id,
+          day: slot.day, period: period.number, periodLabel: period.label, starttime: period.starttime, endtime: period.endtime };
+        const placed = occupancy.occupied.get(key) || [];
+        const same = placed.find(function (row) { return row.lesson.subjectid === p.subject?.id; });
+        const conflict = placed.find(function (row) { return row.lesson.subjectid !== p.subject?.id; });
+        if (conflict) {
+          item.detail = 'conflito com ' + (subjects.get(conflict.lesson.subjectid)?.name || 'outra aula');
+        } else if (same) {
+          item.status = 'existing';
+          item.lessonId = same.lesson.id; item.cardId = same.card.id;
+          existing.push(item);
+        } else if (occupancy.unplaced.has(teacher.id)) {
+          item.detail = 'já tem um cartão de atendimento sem período no EduPage';
+        } else if (availability?.some(function (weeks) {
+          return weeks.some(function (days) { return days[slot.day][period.number] === '0'; });
+        })) {
+          item.detail = 'período bloqueado no tempo livre do professor';
+        } else {
+          item.status = 'create';
+          toCreate.push(item);
+        }
+        if (item.detail) {
+          item.status = 'conflict';
+          issues.push(item.teacherName + ', ' + WEEKDAYS[item.day] + ' ' + item.periodLabel + ': ' + item.detail + '.');
+        }
+        items.push(item);
+      });
+    });
+
+    if (toCreate.length && !p.subject) {
+      p.subjectToCreate = { ...ATTENDANCE_SUBJECT };
+      operations.push({ op: 'add', table: 'subjects', ref: 'new-subject', before: null, after: p.subjectToCreate });
+      operations.push({ op: 'update', table: 'subjects', subjectRef: 'new-subject', before: null, after: ATTENDANCE_SUBJECT_SETTINGS });
+    }
+    toCreate.forEach(function (item) {
+      const key = item.teacherId + ':' + item.day + ':' + item.period;
+      item.lesson = { subjectid: p.subject?.id || null, teacherids: [item.teacherId], classids: [], groupids: [],
+        count: 1, durationperiods: 1, metaclassroomidss: [['*teacher']] };
+      item.card = { period: String(item.period), days: dayMask(item.day), weeks: '1', locked: false, classroomids: [] };
+      operations.push({ op: 'add', table: 'lessons', ref: key, subjectRef: p.subject ? null : 'new-subject', before: null, after: item.lesson });
+      operations.push({ op: 'update', table: 'cards', lessonRef: key, before: null, after: item.card,
+        slot: { label: item.periodLabel, starttime: item.starttime, endtime: item.endtime } });
+    });
+    return p;
+  }
+
+  /** Refresh the preview and teacher/period selectors without writing to EduPage. */
+  async function planAttendance() {
+    if (locked()) return;
+    S.busy = true;
+    S.attendancePlan = null;
+    S.message = null;
+    render();
+    try {
+      S.attendanceData = await fetchTables(ATTENDANCE_FIELDS);
+      S.attendancePlan = buildAttendancePlan(S.attendanceData, S.attendanceInput);
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Erro ao ler os atendimentos: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Compare the saved lesson fields with the requested creation payload. */
+  function verifiedAttendanceLesson(lesson, expected) {
+    return !!lesson && lesson.subjectid === expected.subjectid && Number(lesson.count) === 1 &&
+      Number(lesson.durationperiods) === 1 && JSON.stringify(lesson.teacherids) === JSON.stringify(expected.teacherids) &&
+      !(lesson.classids || []).some(Boolean) && !(lesson.groupids || []).some(Boolean) &&
+      JSON.stringify(lesson.metaclassroomidss) === JSON.stringify(expected.metaclassroomidss);
+  }
+
+  /** Compare the saved placement with the requested one-period, roomless and unlocked card. */
+  function verifiedAttendanceCard(card, expected) {
+    return !!card && String(card.period) === expected.period && card.days === expected.days && card.weeks === expected.weeks &&
+      card.locked === expected.locked && !(card.classroomids || []).some(Boolean);
+  }
+
+  /** Stop an apply or undo when the open timetable no longer matches the confirmation. */
+  function assertAttendanceDocument(data, target) {
+    if (S.ttgpid !== target.ttgpid || (data.globals?.[0]?.tt_name || '') !== target.doc) {
+      throw new Error('O documento aberto mudou. Confira o horário antes de continuar.');
+    }
+  }
+
+  /** Serialize attendance writes across panels in the same browser origin. */
+  async function withAttendanceLock(action, approved) {
+    const locks = window.navigator?.locks;
+    if (!locks) return action(approved);
+    try {
+      await locks.request('edu-tools-attendance-' + S.ttgpid, { ifAvailable: true }, function (lock) {
+        if (!lock) throw new Error('Outra aba está gravando atendimentos neste horário. Confira a prévia novamente.');
+        return action(approved);
+      });
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Atendimentos: ' + e.message };
+      render();
+    }
+  }
+
+  /** Record each write, including partial progress, for a guarded undo and the audit report. */
+  async function applyAttendance(approvedOperations) {
+    if (S.busy || S.attendanceBackup?.incomplete) return;
+    const target = { ttgpid: S.ttgpid, doc: S.docName };
+    S.busy = true;
+    S.message = null;
+    render();
+    let backup;
+    try {
+      const fresh = await fetchTables(ATTENDANCE_FIELDS);
+      assertAttendanceDocument(fresh, target);
+      const plan = buildAttendancePlan(fresh, S.attendanceInput);
+      S.attendanceData = fresh;
+      S.attendancePlan = plan;
+      if (plan.blocked || !plan.toCreate.length || JSON.stringify(plan.operations) !== JSON.stringify(approvedOperations)) {
+        throw new Error('O horário ou a seleção mudou desde a prévia. Confira o plano atualizado.');
+      }
+
+      backup = { ...target, at: new Date().toISOString(), operations: approvedOperations, createdSubject: null, items: [],
+        incomplete: true, uncertain: false };
+      downloadJson('audit-atendimentos-before-' + fileStamp() + '.json', backup);
+      S.attendanceBackup = backup;
+      let subjectId = plan.subject?.id;
+      if (plan.subjectToCreate) {
+        backup.uncertain = true;
+        const response = await send({ op: 'add', data: { table: 'subjects', rows: [plan.subjectToCreate] } });
+        const ids = response.r?.data;
+        subjectId = Array.isArray(ids) && ids[0];
+        if (typeof subjectId !== 'string' || !subjectId || fresh.subjects.some(function (s) { return s.id === subjectId; })) {
+          throw new Error('O EduPage não devolveu um novo ID para a disciplina.');
+        }
+        backup.createdSubject = { id: subjectId, beforeUpdate: null, after: null };
+        backup.uncertain = ids.length !== 1;
+        if (backup.uncertain) throw new Error('O EduPage devolveu IDs inesperados ao criar a disciplina.');
+        const created = (await fetchTables({ subjects: ATTENDANCE_FIELDS.subjects })).subjects?.find(function (s) { return s.id === subjectId; });
+        if (!created || created.name !== plan.subjectToCreate.name || created.short !== plan.subjectToCreate.short) {
+          throw new Error('A disciplina criada não confere com a prévia.');
+        }
+        backup.createdSubject.beforeUpdate = created;
+        backup.createdSubject.after = { ...created, constraints: { ...created.constraints, ...ATTENDANCE_SUBJECT_SETTINGS.constraints } };
+        await send({ op: 'update', data: { table: 'subjects', rows: [{ id: subjectId, ...ATTENDANCE_SUBJECT_SETTINGS }] } });
+        const updated = (await fetchTables({ subjects: ATTENDANCE_FIELDS.subjects })).subjects?.find(function (s) { return s.id === subjectId; });
+        if (!updated || updated.name !== plan.subjectToCreate.name || updated.short !== plan.subjectToCreate.short ||
+            updated.constraints?.distributionlevel !== SUBJECT_DISTRIBUTION) {
+          throw new Error('A distribuição semanal da disciplina criada não confere com a prévia.');
+        }
+        backup.createdSubject.after = updated;
+        S.audit.push({ at: new Date().toISOString(), action: 'attendance-create-subject', ...target,
+          subjectId: subjectId, before: null, after: updated, verifyOk: true });
+      }
+
+      const knownIds = new Set(fresh.lessons.map(function (lesson) { return lesson.id; }));
+      for (let index = 0; index < plan.toCreate.length; index += CHUNK) {
+        const chunk = plan.toCreate.slice(index, index + CHUNK);
+        const rows = chunk.map(function (item) { return { ...item.lesson, subjectid: subjectId }; });
+        backup.uncertain = true;
+        const addResponse = await send({ op: 'add', data: { table: 'lessons', rows: rows } });
+        const ids = addResponse.r?.data;
+        const saved = rows.map(function (row, i) {
+          const id = Array.isArray(ids) && ids[i];
+          if (typeof id !== 'string' || !id || knownIds.has(id)) return null;
+          knownIds.add(id);
+          const entry = { lessonId: id, lesson: row, card: chunk[i].card, lessonAfter: null, cardBefore: null, cardAfter: null };
+          backup.items.push(entry);
+          return entry;
+        });
+        backup.uncertain = !Array.isArray(ids) || ids.length !== rows.length || saved.includes(null);
+        if (backup.uncertain) throw new Error('O EduPage devolveu IDs inesperados ao criar os atendimentos.');
+
+        const created = await fetchTables({ lessons: ATTENDANCE_FIELDS.lessons, cards: ATTENDANCE_FIELDS.cards });
+        for (const item of saved) {
+          const lesson = created.lessons.find(function (row) { return row.id === item.lessonId; });
+          const cards = created.cards.filter(function (row) { return row.lessonid === item.lessonId; });
+          if (!verifiedAttendanceLesson(lesson, item.lesson) || cards.length !== 1 || !cards[0].id ||
+              cards[0].period || cards[0].days || cards[0].weeks || cards[0].locked || (cards[0].classroomids || []).some(Boolean)) {
+            throw new Error('Novo atendimento ' + item.lessonId + ' não tem a aula e o cartão esperados.');
+          }
+          item.lessonAfter = lesson;
+          item.cardBefore = cards[0];
+        }
+        const cardRows = saved.map(function (item) { return { id: item.cardBefore.id, ...item.card }; });
+        await send({ op: 'update', data: { table: 'cards', rows: cardRows } });
+        const placed = await fetchTables({ cards: ATTENDANCE_FIELDS.cards });
+        let chunkOk = true;
+        for (const item of saved) {
+          const card = placed.cards.find(function (row) { return row.id === item.cardBefore.id && row.lessonid === item.lessonId; });
+          const verifyOk = verifiedAttendanceCard(card, item.card);
+          if (verifyOk) item.cardAfter = card;
+          else chunkOk = false;
+          S.audit.push({ at: new Date().toISOString(), action: 'attendance-create', ...target, subjectId: subjectId,
+            lessonId: item.lessonId, cardIds: [item.cardBefore.id], before: null,
+            after: { lesson: item.lessonAfter, card: card || null }, verifyOk: verifyOk });
+        }
+        if (!chunkOk) throw new Error('A conferência falhou para um ou mais cartões de atendimento.');
+      }
+
+      const now = await fetchTables(ATTENDANCE_FIELDS);
+      assertAttendanceDocument(now, target);
+      for (const item of backup.items) {
+        const lesson = now.lessons.find(function (row) { return row.id === item.lessonId; });
+        const cards = now.cards.filter(function (row) { return row.lessonid === item.lessonId; });
+        if (!verifiedAttendanceLesson(lesson, item.lesson) || cards.length !== 1 ||
+            cards[0].id !== item.cardBefore.id || !verifiedAttendanceCard(cards[0], item.card)) {
+          throw new Error('O atendimento ' + item.lessonId + ' mudou antes da conferência final.');
+        }
+      }
+      backup.incomplete = false;
+      S.attendanceData = now;
+      S.attendancePlan = buildAttendancePlan(now, S.attendanceInput);
+      S.message = { kind: 'ok', text: backup.items.length + ' atendimento(s) alocado(s) e conferido(s) no EduPage.' };
+    } catch (e) {
+      if (backup) {
+        S.audit.push({ at: new Date().toISOString(), action: 'attendance-create', ...target, after: backup, verifyOk: false, error: e.message });
+        downloadJson('audit-atendimentos-progress-' + fileStamp() + '.json', backup);
+      }
+      S.message = { kind: 'error', text: 'Atendimentos: ' + e.message + (backup ? ' Consulte o relatório ou use Desfazer para as criações identificadas.' : '') };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
+  /** Remove only the still-identical rows created in the approved attendance batch. */
+  async function undoAttendance(approvedBackup) {
+    const backup = S.attendanceBackup;
+    if (!backup || backup !== approvedBackup || S.busy) return;
+    S.busy = true;
+    S.message = null;
+    render();
+    try {
+      const fields = { ...ATTENDANCE_FIELDS, cardrelationships: ['id', 'subjectids'] };
+      const fresh = await fetchTables(fields);
+      assertAttendanceDocument(fresh, backup);
+      const removable = backup.items.filter(function (item) {
+        const lesson = fresh.lessons.find(function (row) { return row.id === item.lessonId; });
+        const cards = fresh.cards.filter(function (row) { return row.lessonid === item.lessonId; });
+        if (!lesson && !cards.length) return false;
+        const card = cards[0];
+        const sameLesson = item.lessonAfter ? JSON.stringify(lesson) === JSON.stringify(item.lessonAfter) : verifiedAttendanceLesson(lesson, item.lesson);
+        const sameCard = card && (item.cardAfter ? JSON.stringify(card) === JSON.stringify(item.cardAfter)
+          : item.cardBefore ? card.id === item.cardBefore.id &&
+            (JSON.stringify(card) === JSON.stringify(item.cardBefore) || verifiedAttendanceCard(card, item.card))
+          : !Number(card.period) && !card.days && !card.weeks && !card.locked && !(card.classroomids || []).some(Boolean));
+        if (!sameLesson || cards.length !== 1 || !sameCard) {
+          throw new Error('O atendimento ' + item.lessonId + ' foi alterado. Revise-o no EduPage antes de desfazer.');
+        }
+        return true;
+      }).map(function (item) { return item.lessonId; });
+      for (let index = 0; index < removable.length; index += CHUNK) {
+        await send({ op: 'remove', data: { table: 'lessons', ids: removable.slice(index, index + CHUNK) } });
+      }
+      let now = await fetchTables(fields);
+      const undone = new Set(backup.items.map(function (item) { return item.lessonId; }));
+      if (now.lessons.some(function (l) { return undone.has(l.id); }) || now.cards.some(function (c) { return undone.has(c.lessonid); })) {
+        throw new Error('Ainda há aulas ou cartões do lote no EduPage.');
+      }
+
+      let keptSubject = false;
+      if (backup.createdSubject) {
+        const id = backup.createdSubject.id;
+        const row = now.subjects.find(function (subject) { return subject.id === id; });
+        if (row) {
+          const changed = ![backup.createdSubject.beforeUpdate, backup.createdSubject.after].some(function (snapshot) {
+            return snapshot && JSON.stringify(row) === JSON.stringify(snapshot);
+          });
+          const used = now.lessons.some(function (lesson) { return lesson.subjectid === id; }) ||
+            !now.cardrelationships || now.cardrelationships.some(function (relation) { return (relation.subjectids || []).includes(id); });
+          if (backup.uncertain || changed || used) keptSubject = true;
+          else {
+            await send({ op: 'remove', data: { table: 'subjects', ids: [id] } });
+            now = await fetchTables(fields);
+            if (now.subjects.some(function (subject) { return subject.id === id; })) throw new Error('A disciplina de atendimento ainda existe.');
+          }
+        }
+      }
+
+      S.audit.push({ at: new Date().toISOString(), action: 'attendance-undo', ttgpid: backup.ttgpid, doc: backup.doc,
+        before: backup, after: { lessonIds: [], keptSubject: keptSubject }, verifyOk: !backup.uncertain });
+      S.attendanceData = now;
+      S.attendancePlan = buildAttendancePlan(now, S.attendanceInput);
+      S.attendanceBackup = null;
+      S.message = { kind: backup.uncertain ? 'error' : 'ok',
+        text: 'Atendimentos identificados removidos e conferidos.' + (keptSubject ? ' A disciplina foi preservada.' : '') +
+          (backup.uncertain ? ' Confira no EduPage a etapa sem resposta completa antes de repetir o lote.' : '') };
+    } catch (e) {
+      S.message = { kind: 'error', text: 'Desfazer atendimentos: ' + e.message };
+    } finally {
+      S.busy = false;
+      render();
+    }
+  }
+
   // ---------------------------------------------------------------- reuniões (docente, ensino)
 
   /**
@@ -4157,7 +4713,7 @@
   /** Audit report (no secrets). */
   function reportJson() {
     return { tool: 'edupage-tools', version: VERSION, ttgpid: S.ttgpid, doc: S.docName, audit: S.audit, backup: S.backup,
-      manualMap: S.manualMap };
+      manualMap: S.manualMap, attendanceBackup: S.attendanceBackup };
   }
 
   // ---------------------------------------------------------------- UI
@@ -4174,6 +4730,7 @@
     { id: 'subjectRooms', label: 'Salas × Disciplinas', group: 'cad' },
     { id: 'lessons', label: 'Criar aulas', group: 'aulas' },
     { id: 'meetings', label: 'Reuniões', group: 'aulas' },
+    { id: 'attendance', label: 'Atendimentos', group: 'aulas' },
     { id: 'prev', label: 'Horário anterior', group: 'aulas' }
   ];
 
@@ -4322,6 +4879,7 @@
       '<input type="file" id="fileRooms" accept=".csv,text/csv" hidden>' +
       '<input type="file" id="fileSubjectRooms" accept=".csv,text/csv" hidden>' +
       '<input type="file" id="filePrefs" accept=".csv,text/csv" hidden>' +
+      '<input type="file" id="fileAttendance" accept=".csv,text/csv" hidden>' +
       '<input type="file" id="fileAsc" accept=".xml,text/xml,application/xml" hidden>';
     UI.shadow = shadow;
     UI.panel = shadow.getElementById('panel');
@@ -4339,6 +4897,7 @@
     bindFile('fileRooms', function (files) { onRoomFile('rooms', files && files[0]); });
     bindFile('fileSubjectRooms', function (files) { onRoomFile('subjectRooms', files && files[0]); });
     bindFile('filePrefs', function (files) { onPrefsFile(files); });
+    bindFile('fileAttendance', function (files) { onAttendanceFile(files && files[0]); });
     bindFile('fileAsc', function (files) { onAscFile(files); });
     shadow.addEventListener('click', function (ev) {
       const btn = ev.target.closest('[data-action]');
@@ -4402,6 +4961,18 @@
       return null;
     }
     switch (action) {
+      case 'planAttendance':
+        if (!locked()) return planAttendance();
+        return;
+      case 'applyAttendance': {
+        const p = S.attendancePlan;
+        if (locked() || !p || p.blocked || !p.toCreate.length || S.attendanceBackup?.incomplete) return;
+        return ask('applyAttendance', 'Criar e alocar os ' + p.toCreate.length + ' atendimento(s) da prévia em "' +
+          S.docName + '" (' + S.ttgpid + ')?', p.operations);
+      }
+      case 'undoAttendance':
+        if (locked() || !S.attendanceBackup) return;
+        return ask('undoAttendance', 'Desfazer o último lote de atendimentos em "' + S.docName + '"?', S.attendanceBackup);
       case 'min':
         UI.panel.classList.toggle('min');
         return null;
@@ -4437,6 +5008,8 @@
         S.confirm = null;
         const run = {
           apply: applyAllAvailable, undo: applyUndo,
+          applyAttendance: function (operations) { return withAttendanceLock(applyAttendance, operations); },
+          undoAttendance: function (backup) { return withAttendanceLock(undoAttendance, backup); },
           bulkTimeoff: function (items) { return writeBulkTimeoff(items, false); },
           undoBulkTimeoff: function (items) { return writeBulkTimeoff(items, true); },
           createSubjects: applyCreateSubjects, undoSubjects: undoCreateSubjects,
@@ -4733,6 +5306,11 @@
       return [n || '✓', n ? 'warn' : 'ok'];
     }
     if (id === 'meetings' && Object.keys(S.meetingPlans).length) { const n = Object.keys(S.meetingPlans).filter(function (k) { return S.meetingPlans[k] && S.meetingPlans[k].changes.length; }).length; return [n || '✓', n ? 'warn' : 'ok']; }
+    if (id === 'attendance' && S.attendancePlan) {
+      const p = S.attendancePlan;
+      const n = p.toCreate.length;
+      return [n || (p.issues.length ? '!' : '✓'), n || p.issues.length ? 'warn' : 'ok'];
+    }
     if (id === 'prev' && S.prevPlan) { const n = prevToSwitch().length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'lessons' && S.lessonPlan) { const n = S.lessonPlan.toCreateLessons + S.lessonPlan.toUpdateRoomLessons + reblockPicked().length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'subjectRooms' && S.subjectRoomPlan) {
@@ -4786,7 +5364,7 @@
     UI.tabs.appendChild(sub);
 
     UI.body.innerHTML = '';
-    ({ teachers: renderTeachers, bulkTimeoff: renderBulkTimeoff, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings, prev: renderPrevious })[S.tab]();
+    ({ teachers: renderTeachers, bulkTimeoff: renderBulkTimeoff, subjects: renderSubjectsTab, rooms: renderRooms, subjectRooms: renderSubjectRooms, prefs: renderPrefs, lessons: renderLessons, meetings: renderMeetings, attendance: renderAttendance, prev: renderPrevious })[S.tab]();
     renderFooter();
   }
 
@@ -5392,6 +5970,158 @@
     add(UI.body, search, note, boxes, transfer, el('div', 'lbl', 'Períodos a alterar em todas as semanas e etapas'), grid, modeLabel, preview, review,
       links([['Reler cadastros', 'readBulkTimeoff', 'ghost', disabled]].concat(bulk.backup
         ? [['Desfazer último lote', 'undoBulkTimeoff', 'danger', disabled]] : [])));
+  }
+
+  /** Load the legacy Google Forms export and refresh the preview against EduPage. */
+  async function onAttendanceFile(file) {
+    if (!file || locked() || S.attendanceMode !== 'csv') return;
+    S.attendanceFile = null;
+    S.attendanceInput.csv = null;
+    S.attendancePlan = null;
+    S.busy = true;
+    render();
+    try {
+      S.attendanceInput.csv = parseAttendanceCsv(await readText(file));
+      S.attendanceFile = { name: file.name, csv: S.attendanceInput.csv };
+    } catch (e) {
+      S.message = { kind: 'error', text: file.name + ': ' + e.message };
+    } finally {
+      S.busy = false;
+    }
+    if (S.attendanceInput.csv) return planAttendance();
+    render();
+  }
+
+  /** Create a labeled teacher select for manual scheduling or resolving a CSV login. */
+  function attendanceTeacherSelect(label, value) {
+    const field = el('label', 'bulk-field', label);
+    const select = el('select', 'bulk-input');
+    const teacherName = function (row) { return row.name || [row.firstname, row.lastname].filter(Boolean).join(' ') || row.short || row.id; };
+    const placeholder = el('option', null, 'Selecione um professor');
+    placeholder.value = '';
+    select.appendChild(placeholder);
+    (S.attendanceData?.teachers || []).slice().sort(function (a, b) {
+      return teacherName(a).localeCompare(teacherName(b), 'pt-BR');
+    }).forEach(function (row) {
+      const name = teacherName(row);
+      const option = el('option', null, row.short && row.short !== name ? name + ' (' + row.short + ')' : name);
+      option.value = row.id;
+      select.appendChild(option);
+    });
+    select.value = value;
+    select.disabled = locked();
+    field.appendChild(select);
+    return { field: field, select: select };
+  }
+
+  /** Show the CSV importer or a professor's weekly checkbox grid, with one shared preview. */
+  function renderAttendance() {
+    const disabled = locked();
+    const source = el('label', 'bulk-field', 'Forma de preenchimento');
+    const mode = el('select', 'bulk-input');
+    [['csv', 'Importar CSV'], ['manual', 'Preencher por professor']].forEach(function (entry) {
+      const option = el('option', null, entry[1]);
+      option.value = entry[0];
+      mode.appendChild(option);
+    });
+    mode.value = S.attendanceMode;
+    mode.disabled = disabled;
+    mode.addEventListener('change', function () {
+      S.attendanceMode = mode.value;
+      S.attendanceInput.csv = mode.value === 'csv' ? S.attendanceFile?.csv || null : null;
+      S.attendancePlan = null;
+      S.message = null;
+      if (S.attendanceInput.csv || (mode.value === 'manual' && !S.attendanceData)) return planAttendance();
+      render();
+    });
+    source.appendChild(mode);
+    add(UI.body, source);
+
+    const review = el('div');
+    add(review, renderAttendancePreview(S.attendancePlan));
+    if (S.attendanceMode === 'csv') {
+      const file = S.attendanceFile;
+      add(UI.body, el('p', 'lede', 'Importe as respostas em CSV do formulário de horários de atendimento.'),
+        picker('fileAttendance', 'Escolher CSV de atendimentos…', file ? [file.name] : []),
+        file ? links([['Atualizar prévia', 'planAttendance', null, disabled]]) : null);
+    } else if (!S.attendanceData) {
+      add(UI.body, button('Carregar professores e períodos', 'planAttendance', 'secondary', disabled));
+    } else {
+      const control = attendanceTeacherSelect('Professor', S.attendanceInput.teacherId);
+      const teacher = control.select;
+      teacher.addEventListener('change', function () {
+        S.attendanceInput.teacherId = teacher.value;
+        S.attendanceInput.slots = [];
+        S.attendancePlan = null;
+        S.message = null;
+        render();
+        UI.body.querySelector('#attendance-teacher').focus();
+      });
+      teacher.id = 'attendance-teacher';
+      add(UI.body, control.field);
+      if (teacher.value) {
+        const slots = new Set(S.attendanceInput.slots);
+        const preview = button('Conferir atendimentos', 'planAttendance', 'secondary', disabled || !slots.size);
+        const grid = weeklyCheckboxGrid(attendancePeriods(S.attendanceData), slots, disabled, function () {
+          S.attendanceInput.slots = Array.from(slots);
+          S.attendancePlan = null;
+          preview.disabled = disabled || !slots.size;
+          review.replaceChildren();
+        }, 'Períodos de atendimento');
+        add(UI.body, el('p', 'lede', 'Marque os períodos semanais de atendimento.'), grid, preview);
+      }
+    }
+    add(UI.body, review, S.attendanceBackup
+      ? links([['Desfazer último lote', 'undoAttendance', 'danger', disabled]]) : null);
+  }
+
+  /** Show the appointments the confirmed operation will create and any slots left pending. */
+  function renderAttendancePreview(p) {
+    if (!p) return null;
+    const section = el('div');
+    const rows = function (items) {
+      return items.map(function (item) {
+        const hours = item.starttime && item.endtime ? ' · ' + item.starttime + '–' + item.endtime : '';
+        return { cells: [item.teacherName, WEEKDAYS[item.day], item.periodLabel + hours] };
+      });
+    };
+    const linksNeeded = new Map((p.unmatched || []).map(function (entry) { return [entry.login, entry.label]; }));
+    (S.attendanceInput.csv?.answers || []).forEach(function (answer) {
+      if (S.attendanceInput.teacherOverrides[answer.email]) {
+        linksNeeded.set(answer.email, [answer.name, answer.email].filter(Boolean).join(' · '));
+      }
+    });
+    const teacherLinks = linksNeeded.size ? fold('Vincular professores do CSV', linksNeeded.size, function (body) {
+      linksNeeded.forEach(function (label, login) {
+        const current = S.attendanceInput.teacherOverrides[login] || '';
+        const control = attendanceTeacherSelect(label, current);
+        control.select.firstChild.textContent = 'Identificação automática';
+        control.select.addEventListener('change', function () {
+          if (control.select.value) S.attendanceInput.teacherOverrides[login] = control.select.value;
+          else delete S.attendanceInput.teacherOverrides[login];
+          S.attendanceMappingOpen = true;
+          planAttendance();
+        });
+        add(body, control.field);
+      });
+    }, S.attendanceMappingOpen) : null;
+    if (teacherLinks) teacherLinks.addEventListener('toggle', function () { S.attendanceMappingOpen = teacherLinks.open; });
+    add(section, kpis([
+      [p.toCreate.length, 'a alocar', p.toCreate.length ? 'warn' : 'ok'],
+      [p.existing.length, 'já alocados', 'ok'],
+      [p.issues.length, 'pendências', p.issues.length ? 'warn' : 'ok']
+    ]), warningsFold([['Pendências', p.issues], ['Informações', p.info]]),
+    teacherLinks,
+    p.toCreate.length ? fold('Atendimentos a alocar', p.toCreate.length, function (body) {
+      if (p.subjectToCreate) add(body, el('p', 'lede', 'Criar disciplina Atendimento.'));
+      add(body, table(['Professor', 'Dia', 'Período'], rows(p.toCreate), ['48%', '18%', '34%']));
+    }, true) : null,
+    p.existing.length ? fold('Atendimentos já alocados', p.existing.length, function (body) {
+      add(body, table(['Professor', 'Dia', 'Período'], rows(p.existing), ['48%', '18%', '34%']));
+    }) : null,
+    p.toCreate.length && !p.blocked && !S.attendanceBackup?.incomplete
+      ? button('Alocar ' + p.toCreate.length + ' atendimento(s)', 'applyAttendance', 'primary', locked()) : null);
+    return section;
   }
 
   /** Tab "Reuniões": the two weekly meetings (subject + one locked lesson each). */
@@ -6089,6 +6819,7 @@
       subjectShort: subjectShort,
       turmaPrefix: turmaPrefix,
       parseRooms: parseRooms,
+      parseAttendanceCsv: parseAttendanceCsv,
       parseAscXml: parseAscXml,
       ascPairs: ascPairs,
       reblockSteps: reblockSteps,
