@@ -6,7 +6,7 @@
  * -----
  * 1. Open the timetable editor logged in:
  *      https://<school>.edupage.org/timetable/online.php?ttgpid=<ID>
- * 2. Paste this whole file into the DevTools console. A panel opens bottom-right.
+ * 2. Open the unpacked Chrome extension, or paste this file into DevTools for a floating panel.
  * 3. Console API: __eduTools.status() / .refresh() / .reportJson()
  *
  * Layout: one tab per tool, including Aulas → Atendimentos (CSV do formulário ou grade manual). Each tab is
@@ -82,7 +82,8 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.30.1';
+  const VERSION = '1.31.1';
+  const SIDE_PANEL = window.location.protocol === 'chrome-extension:' ? window.__eduToolsSidePanel : null;
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   /** Fields re-read to prove that only `timeoff` changed. */
   const TEACHER_FIELDS = ['id', 'firstname', 'lastname', 'name', 'short', 'color', 'timeoff',
@@ -153,6 +154,11 @@
 
   // ---------------------------------------------------------------- page context
 
+  /** Isolate stored timetable preferences by school when running from the extension origin. */
+  function scopedKey(key) {
+    return SIDE_PANEL ? SIDE_PANEL.origin + '|' + key : key;
+  }
+
   /** Read ttgpid from the URL or EduPage globals. */
   function getTtgpid() {
     const fromUrl = new URLSearchParams(window.location.search).get('ttgpid');
@@ -207,13 +213,18 @@
    */
   async function send(desc) {
     if (!S.gsh) throw new Error('__gsh não encontrado');
-    const res = await window.fetch(ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body: JSON.stringify({ __args: [null, Number(S.ttgpid), desc], __gsh: S.gsh })
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const json = await res.json();
+    let json;
+    if (SIDE_PANEL) {
+      json = await SIDE_PANEL.send(desc);
+    } else {
+      const res = await window.fetch(ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({ __args: [null, Number(S.ttgpid), desc], __gsh: S.gsh })
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      json = await res.json();
+    }
     const err = apiError(json);
     if (err) throw new Error(err);
     return json;
@@ -1317,7 +1328,7 @@
    * localStorage key for the operator's manual matches, per timetable name (the ttgpid changes
    * every time the document is reopened). Values are subject names / room abbreviations, not ids.
    */
-  function manualMapKey() { return 'edu-tools-manual-map-' + (S.docName || S.ttgpid); }
+  function manualMapKey() { return scopedKey('edu-tools-manual-map-' + (S.docName || S.ttgpid)); }
 
   /** Load the manual map once the timetable name is known. */
   function ensureManualMap() {
@@ -3053,7 +3064,7 @@
    * Undo records of the switches made in this document, newest last. Saved in localStorage per
    * timetable name after every chunk, so a page reload (e.g. after "documento fechado") keeps them.
    */
-  function prevBackupsKey() { return 'edu-tools-prev-backups-' + (S.docName || S.ttgpid); }
+  function prevBackupsKey() { return scopedKey('edu-tools-prev-backups-' + (S.docName || S.ttgpid)); }
 
   /** Load the undo records once the timetable name is known (never throws). */
   function ensurePrevBackups() {
@@ -4194,7 +4205,7 @@
     const locks = window.navigator?.locks;
     if (!locks) return action(approved);
     try {
-      await locks.request('edu-tools-attendance-' + S.ttgpid, { ifAvailable: true }, function (lock) {
+      await locks.request(scopedKey('edu-tools-attendance-' + S.ttgpid), { ifAvailable: true }, function (lock) {
         if (!lock) throw new Error('Outra aba está gravando atendimentos neste horário. Confira a prévia novamente.');
         return action(approved);
       });
@@ -4425,7 +4436,7 @@
   }
 
   /** localStorage key of the manually ticked teachers of a meeting (per timetable name). */
-  function meetingPickKey(kind) { return 'edu-tools-meeting-' + kind + '-' + (S.docName || S.ttgpid); }
+  function meetingPickKey(kind) { return scopedKey('edu-tools-meeting-' + kind + '-' + (S.docName || S.ttgpid)); }
 
   /** Saved manual selection (teacher ids) or null. Never throws. */
   function loadMeetingPick(kind) {
@@ -4748,6 +4759,12 @@
     '.panel{position:fixed;right:16px;bottom:16px;width:480px;max-height:82vh;display:flex;flex-direction:column;',
     'background:#0f1117;color:#e5e7eb;border:1px solid #273449;border-radius:14px;z-index:2147483646;',
     'font:12.5px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;box-shadow:0 16px 48px rgba(0,0,0,.5);overflow:hidden}',
+    ':host([hidden]){display:none}',
+    '.panel.side-panel{inset:0;width:auto;max-height:none;border:0;border-radius:0;box-shadow:none}',
+    '.side-panel .hdr{cursor:default}',
+    '.side-panel .doc{max-width:none;min-width:0}',
+    '.side-panel .grp{padding-inline:3px}',
+    '.side-panel .subtabs{gap:0 12px;flex-wrap:wrap;overflow:visible}',
     '.hdr{display:flex;align-items:center;gap:8px;padding:10px 12px;cursor:move;border-bottom:1px solid #1f2937}',
     '.title{font-weight:650;font-size:13px;color:#f8fafc}',
     '.doc{font-size:11.5px;color:#93c5fd;background:#0c1a33;border:1px solid #1e3a8a;border-radius:99px;padding:1px 9px;',
@@ -4859,17 +4876,18 @@
     '.picks{display:grid;grid-template-columns:repeat(3,1fr);gap:2px 8px}.pick{font-size:12px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}'
   ].join('');
 
-  /** Build the floating panel once; tab contents are re-rendered by render(). */
+  /** Build the panel once in its floating or Chrome side-panel layout. */
   function buildUI() {
     const host = document.createElement('div');
     host.id = 'edu-tools-host';
+    if (SIDE_PANEL) host.hidden = true;
     document.documentElement.appendChild(host);
     const shadow = host.attachShadow({ mode: 'open' });
     shadow.innerHTML = '<style>' + CSS + '</style>' +
-      '<div class="panel" id="panel">' +
+      '<div class="panel' + (SIDE_PANEL ? ' side-panel' : '') + '" id="panel">' +
       '<div class="hdr" id="hdr"><span class="title" title="Ferramentas EduPage v' + VERSION + '">EduPage</span>' +
       '<span class="doc" id="doc"></span><span class="spin" id="spin"></span>' +
-      '<button class="icon" data-action="min" title="Minimizar">–</button></div>' +
+      (SIDE_PANEL ? '' : '<button class="icon" data-action="min" title="Minimizar">–</button>') + '</div>' +
       '<div class="tabs" id="tabs"></div>' +
       '<div class="body" id="body"></div>' +
       '<div class="foot" id="foot"></div>' +
@@ -4905,7 +4923,7 @@
     });
     try { S.tab = localStorage.getItem('edu-tools-tab') || 'teachers'; } catch (e) { S.tab = 'teachers'; }
     if (!TABS.some(function (t) { return t.id === S.tab; })) S.tab = 'teachers';
-    makeDraggable();
+    if (!SIDE_PANEL) makeDraggable();
   }
 
   /** Drag the panel by its header. */
@@ -6794,12 +6812,12 @@
 
   /** Install the panel and load teachers. */
   function init() {
-    S.ttgpid = getTtgpid();
+    S.ttgpid = SIDE_PANEL ? SIDE_PANEL.ttgpid : getTtgpid();
     if (!S.ttgpid) {
       console.error('[edu-tools] ttgpid não encontrado. Abra timetable/online.php?ttgpid=<ID>.');
       return;
     }
-    S.gsh = findGsh();
+    S.gsh = SIDE_PANEL ? true : findGsh();
     buildUI();
     window.__eduTools = {
       version: VERSION,

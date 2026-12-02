@@ -1,0 +1,60 @@
+{
+  "source": "email",
+  "proposalId": null,
+  "proposalDate": "2030-01-15",
+  "solicitante": "coordenacao@example.test",
+  "status": "Aceitação automática sem revisão",
+  "reviewFlow": "coordinator_bypass",
+  "warning": "Exemplo fictício. A proposta exige revisão antes de qualquer alteração.",
+  "entries": [
+    {
+      "kind": "modified",
+      "subject": "DEM2 - Disciplina Exemplo",
+      "subjectCode": "DEM2",
+      "class": "DEM-2AN",
+      "group": null,
+      "original": {
+        "slot": { "day": "QUA", "start": "19:00", "end": "22:15" },
+        "professors": ["Docente A"],
+        "classrooms": ["Lab 1"]
+      },
+      "changes": [
+        { "type": "time", "from": { "day": "QUA", "start": "19:00", "end": "22:15" }, "to": { "day": "QUI", "start": "19:00", "end": "22:15" } },
+        { "type": "professor", "removed": ["Docente A"], "added": ["Docente B"] },
+        { "type": "classroom", "removed": ["Lab 1"], "added": ["Sala 204"] }
+      ]
+    },
+    {
+      "kind": "split-root",
+      "subject": "DEM1 - Projeto Exemplo",
+      "subjectCode": "DEM1",
+      "class": "DEM-1AM",
+      "group": "Grupo 1",
+      "original": {
+        "slot": { "day": "TER", "start": "07:30", "end": "09:00" },
+        "professors": ["Docente C"]
+      },
+      "changes": [
+        {
+          "type": "time-split",
+          "from": { "day": "TER", "start": "07:30", "end": "09:00" },
+          "to": [
+            { "day": "TER", "start": "07:30", "end": "08:15" },
+            { "day": "SEX", "start": "07:30", "end": "08:15" }
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "split-child",
+      "subject": "DEM1 - Projeto Exemplo",
+      "subjectCode": "DEM1",
+      "class": "DEM-1AM",
+      "group": "Grupo 1",
+      "original": null,
+      "changes": [
+        { "type": "time-add", "to": { "day": "SEX", "start": "07:30", "end": "08:15" } }
+      ]
+    }
+  ]
+}

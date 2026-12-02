@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "EduPage Automator",
+  "version": "1.31.1",
+  "description": "Ferramentas para o editor de horários do EduPage na barra lateral do Chrome.",
+  "minimum_chrome_version": "114",
+  "permissions": ["sidePanel", "scripting"],
+  "host_permissions": ["https://*.edupage.org/*"],
+  "background": { "service_worker": "extension/background.js" },
+  "action": { "default_title": "Abrir EduPage Automator" },
+  "side_panel": { "default_path": "extension/sidepanel.html" },
+  "incognito": "not_allowed"
+}

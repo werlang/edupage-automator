@@ -3,3 +3,7 @@ node_modules/
 probe-*.md
 audit-*.json
 csv/*
+.env
+.env.*
+!.env.example
+/build/chrome-extension/
