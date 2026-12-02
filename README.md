@@ -70,3 +70,7 @@ O [schema de propostas do TrocaAula](docs/proposal-schema.md) documenta um contr
 ## Dados locais
 
 Use `csv/` para guardar exportações locais. Mantenha arquivos reais de horários, respostas de formulários e backups fora do controle de versão. Os exemplos versionados usam dados fictícios. Antes de compartilhar capturas ou relatórios operacionais, confira o nome do horário e os dados que eles exibem.
+
+## Licença
+
+O código é distribuído sob a [licença MIT](LICENSE).
