@@ -80,7 +80,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.28.0';
+  const VERSION = '1.28.1';
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   /** Fields re-read to prove that only `timeoff` changed. */
   const TEACHER_FIELDS = ['id', 'firstname', 'lastname', 'name', 'short', 'color', 'timeoff',
@@ -3740,6 +3740,16 @@
     if (span.length !== M.duration) issues.push('Períodos ' + M.startShort + '… não encontrados no EduPage.');
     const startPeriod = span.length ? String(span[0].period) : null;
     const spanLabel = span.map(function (p) { return p.short; }).join('–') + (span.length ? ' (' + span[0].starttime + '–' + span[span.length - 1].endtime + ')' : '');
+    const periodNumbers = span.map(function (p) { return Number(p.period); });
+    if (periodNumbers.some(function (p) { return !Number.isInteger(p) || p < 1 || p > 18; })) {
+      issues.push('Períodos fora da grade de tempo livre do EduPage.');
+    }
+    // A new meeting subject is available only during its two scheduled periods.
+    const subjectTimeoff = [[Array.from({ length: 5 }, function (_, day) {
+      return Array.from({ length: 19 }, function (_, period) {
+        return day === M.day && periodNumbers.includes(period) ? '1' : '0';
+      }).join('');
+    })]];
 
     // Subject, lesson, card.
     const subjects = (t.subjects || []).filter(function (x) { return matchKey(x.name) === matchKey(M.subject); });
@@ -3783,7 +3793,7 @@
     wanted.sort(function (a, b) { return String(shortOf[a]).localeCompare(String(shortOf[b])); });
     wanted.forEach(function (id) {
       const tch = teachers.find(function (x) { return x.id === id; });
-      if (tch && timeoffBlocks(tch.timeoff, M.day, span.map(function (p) { return Number(p.period); }))) {
+      if (tch && timeoffBlocks(tch.timeoff, M.day, periodNumbers)) {
         info.push(shortOf[id] + ': o tempo livre bloqueia ' + M.dayLabel + ' ' + spanLabel + ' — o cartão travado vai conflitar.');
       }
     });
@@ -3793,7 +3803,7 @@
     const poolWanted = room ? [[room.id]] : null;
     const wantCard = room && startPeriod ? { period: startPeriod, days: dayMask(M.day), weeks: '1', classroomids: [room.id], locked: true } : null;
     const changes = [];
-    if (!subject) changes.push('criar a disciplina "' + M.subject + '" (' + short + ')');
+    if (!subject) changes.push('criar a disciplina "' + M.subject + '" (' + short + ') com tempo livre só em ' + M.dayLabel + ' ' + spanLabel);
     if (!lesson) changes.push('criar a aula (sem turma, ' + M.duration + ' períodos, ' + wanted.length + ' professores)');
     const lessonPatch = {};
     if (lesson) {
@@ -3812,7 +3822,7 @@
     if (!lesson || !cardOk) changes.push('cartão em ' + M.dayLabel + ' ' + spanLabel + ', ' + (room ? room.name : '?') + ', travado');
 
     return {
-      kind: kind, subject: subject, short: short, lesson: lesson, card: card, room: room, spanLabel: spanLabel,
+      kind: kind, subject: subject, short: short, subjectTimeoff: subjectTimeoff, lesson: lesson, card: card, room: room, spanLabel: spanLabel,
       wanted: wanted, wantedNames: wanted.map(function (id) { return shortOf[id]; }), added: added, removed: removed,
       notCounted: notCounted, lessonPatch: lessonPatch, wantCard: wantCard, cardOk: cardOk,
       teachers: teachers.map(function (x) { return { id: x.id, short: shortOf[x.id] }; }).sort(function (a, b) { return String(a.short).localeCompare(String(b.short)); }),
@@ -3849,11 +3859,16 @@
     try {
       let subjectId = p.subject && p.subject.id;
       if (!subjectId) {
-        const j = await send({ op: 'add', data: { table: 'subjects', rows: [{ name: M.subject, short: p.short }] } });
+        const j = await send({ op: 'add', data: { table: 'subjects', rows: [{ name: M.subject, short: p.short, timeoff: p.subjectTimeoff }] } });
         subjectId = j.r && j.r.data && j.r.data[0];
         if (!subjectId) throw new Error('o EduPage não devolveu o id da disciplina');
         backup.createdSubject = subjectId;
         await send({ op: 'update', data: { table: 'subjects', rows: [{ id: subjectId, constraints: { distributionlevel: SUBJECT_DISTRIBUTION } }] } });
+        const subjects = (await fetchTables({ subjects: ['id', 'timeoff'] })).subjects || [];
+        const created = subjects.find(function (x) { return x.id === subjectId; });
+        if (!created || JSON.stringify(created.timeoff) !== JSON.stringify(p.subjectTimeoff)) {
+          throw new Error('o tempo livre da disciplina criada não confere');
+        }
       }
       let lessonId = p.lesson && p.lesson.id;
       if (!lessonId) {
@@ -3878,7 +3893,8 @@
         JSON.stringify(l.metaclassroomidss) === JSON.stringify([[p.room.id]]) && c.period === p.wantCard.period &&
         c.days === p.wantCard.days && JSON.stringify(c.classroomids) === JSON.stringify(p.wantCard.classroomids) && c.locked === true;
       S.audit.push({ at: new Date().toISOString(), action: 'meeting-' + kind, ttgpid: S.ttgpid, doc: S.docName, subjectId: subjectId,
-        lessonId: lessonId, teachers: p.wantedNames, before: { lesson: backup.lesson, card: backup.card }, after: { lesson: l || null, card: c || null }, verifyOk: ok });
+        lessonId: lessonId, teachers: p.wantedNames, before: { lesson: backup.lesson, card: backup.card },
+        after: { lesson: l || null, card: c || null, subjectTimeoff: backup.createdSubject ? p.subjectTimeoff : null }, verifyOk: ok });
       S.message = ok
         ? { kind: 'ok', text: 'Pronto: "' + M.subject + '" com ' + p.wanted.length + ' professor(es), ' + M.dayLabel + ' ' + p.spanLabel + ', ' + p.room.name + ', travada. Conferida relendo do EduPage.' }
         : { kind: 'error', text: 'Gravado, mas a conferência falhou. Use "Desfazer" ou me envie o relatório.' };

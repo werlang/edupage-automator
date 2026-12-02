@@ -1010,3 +1010,29 @@ test('Preferências: "Garantia de 1 dia Livre" is not managed (left as it is, ev
   assert.ok(!p.issues.concat(p.info).some((x) => /Garantia/.test(x)), p.issues.concat(p.info).join('\n'));
   assert.deepEqual([...p.items.find((i) => i.id === 'r6').after].sort(), ['t1', 't2']);
 });
+
+test('creating meeting subjects blocks every slot outside the meeting', async () => {
+  const db = doc([]);
+  db.classrooms = [{ id: 'aud', name: 'Auditório' }, { id: 's05', short: 'S05' }];
+  db.periods = [
+    { period: 5, short: 'M5' }, { period: 6, short: 'M6' },
+    { period: 11, short: 'T5' }, { period: 12, short: 'T6' }
+  ];
+  const { I } = loadPanel(db);
+  I.S.gsh = 'abcdef12';
+  I.S.docName = 'Meetings';
+  I.S.prefsCsv = { answers: [] };
+  await I.onAction('planMeeting');
+  I.onAction('mteach:ensino:t1', { checked: true });
+
+  for (const [kind, short, day, first] of [['docente', 'RD', 2, 11], ['ensino', 'RE', 1, 5]]) {
+    I.onAction('meeting:' + kind);
+    await I.onAction('confirm');
+    assert.equal(I.S.message.kind, 'ok', I.S.message.text);
+    const { timeoff } = db.subjects.find((subject) => subject.short === short);
+    const unavailable = '0'.repeat(19);
+    const expected = Array(5).fill(unavailable);
+    expected[day] = '0'.repeat(first) + '11' + '0'.repeat(17 - first);
+    assert.deepEqual(timeoff, [[expected]]);
+  }
+});
