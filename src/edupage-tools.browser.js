@@ -5183,6 +5183,87 @@
     return section;
   }
 
+  /** Build the shared weekly checkbox table with bulk toggles for each day and period. */
+  function weeklyCheckboxGrid(periods, slots, disabled, onChange, label) {
+    const grid = el('table', 'bulk-grid');
+    grid.setAttribute('aria-label', label);
+    const cells = new Map();
+    const groups = [];
+
+    /** Keep each row and day control in sync with its cells. */
+    function updateGroupChecks() {
+      groups.forEach(function (group) {
+        const count = group.keys.filter(function (key) { return slots.has(key); }).length;
+        group.input.checked = count === group.keys.length;
+        group.input.indeterminate = count > 0 && count < group.keys.length;
+      });
+    }
+
+    /** Change the chosen cells together and invalidate the old preview once. */
+    function setSlots(keys, checked) {
+      keys.forEach(function (key) {
+        if (checked) slots.add(key);
+        else slots.delete(key);
+        cells.get(key).checked = checked;
+      });
+      updateGroupChecks();
+      onChange();
+    }
+
+    /** Create an accessible header toggle for a group of periods. */
+    function slotGroup(text, description, keys) {
+      const controlLabel = el('label');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.disabled = disabled;
+      input.setAttribute('aria-label', description);
+      input.addEventListener('change', function () { setSlots(keys, input.checked); });
+      groups.push({ input: input, keys: keys });
+      controlLabel.title = description;
+      add(controlLabel, input, el('span', null, text));
+      return controlLabel;
+    }
+
+    const header = el('thead');
+    const titles = el('tr');
+    titles.appendChild(el('th', null, 'Período'));
+    WEEKDAYS.forEach(function (day, index) {
+      const heading = el('th');
+      heading.scope = 'col';
+      heading.appendChild(slotGroup(day.slice(0, 3), 'Todos os períodos de ' + day,
+        periods.map(function (period) { return index + ':' + period.number; })));
+      titles.appendChild(heading);
+    });
+    header.appendChild(titles);
+    const body = el('tbody');
+    periods.forEach(function (period) {
+      const row = el('tr');
+      const heading = el('th');
+      heading.scope = 'row';
+      heading.appendChild(slotGroup(period.label, period.label + ' em todos os dias',
+        WEEKDAYS.map(function (_, index) { return index + ':' + period.number; })));
+      row.appendChild(heading);
+      WEEKDAYS.forEach(function (day, index) {
+        const cell = el('td');
+        const input = el('input');
+        const key = index + ':' + period.number;
+        input.type = 'checkbox';
+        input.setAttribute('aria-label', day + ' ' + period.label);
+        input.checked = slots.has(key);
+        input.disabled = disabled;
+        input.addEventListener('change', function () { setSlots([key], input.checked); });
+        cells.set(key, input);
+        cell.appendChild(input);
+        row.appendChild(cell);
+      });
+      body.appendChild(row);
+    });
+    updateGroupChecks();
+    add(grid, header, body);
+    return grid;
+
+  }
+
   /** Let the operator match, transfer and edit a single batch of weekly slots. */
   function renderBulkTimeoff() {
     const bulk = bulkTimeoff;
@@ -5232,80 +5313,7 @@
     const removePicked = el('button', 'secondary', '← Remover');
     add(transfer, addPicked, addAll, removePicked);
 
-    const grid = el('table', 'bulk-grid');
-    const cells = new Map();
-    const groups = [];
-
-    /** Keep each row and day control in sync with its cells. */
-    function updateGroupChecks() {
-      groups.forEach(function (group) {
-        const count = group.keys.filter(function (key) { return bulk.slots.has(key); }).length;
-        group.input.checked = count === group.keys.length;
-        group.input.indeterminate = count > 0 && count < group.keys.length;
-      });
-    }
-
-    /** Change the chosen cells together and invalidate the old preview once. */
-    function setSlots(keys, checked) {
-      keys.forEach(function (key) {
-        if (checked) bulk.slots.add(key);
-        else bulk.slots.delete(key);
-        cells.get(key).checked = checked;
-      });
-      updateGroupChecks();
-      invalidatePreview();
-    }
-
-    /** Create an accessible header toggle for a group of periods. */
-    function slotGroup(text, description, keys) {
-      const label = el('label');
-      const input = el('input');
-      input.type = 'checkbox';
-      input.disabled = disabled;
-      input.setAttribute('aria-label', description);
-      input.addEventListener('change', function () { setSlots(keys, input.checked); });
-      groups.push({ input: input, keys: keys });
-      label.title = description;
-      add(label, input, el('span', null, text));
-      return label;
-    }
-
-    const header = el('thead');
-    const titles = el('tr');
-    titles.appendChild(el('th', null, 'Período'));
-    WEEKDAYS.forEach(function (day, index) {
-      const heading = el('th');
-      heading.scope = 'col';
-      heading.appendChild(slotGroup(day.slice(0, 3), 'Todos os períodos de ' + day,
-        BULK_PERIODS.map(function (period) { return index + ':' + period.number; })));
-      titles.appendChild(heading);
-    });
-    header.appendChild(titles);
-    const body = el('tbody');
-    BULK_PERIODS.forEach(function (period) {
-      const row = el('tr');
-      const heading = el('th');
-      heading.scope = 'row';
-      heading.appendChild(slotGroup(period.label, period.label + ' em todos os dias',
-        WEEKDAYS.map(function (_, index) { return index + ':' + period.number; })));
-      row.appendChild(heading);
-      WEEKDAYS.forEach(function (day, index) {
-        const cell = el('td');
-        const input = el('input');
-        const key = index + ':' + period.number;
-        input.type = 'checkbox';
-        input.setAttribute('aria-label', day + ' ' + period.label);
-        input.checked = bulk.slots.has(key);
-        input.disabled = disabled;
-        input.addEventListener('change', function () { setSlots([key], input.checked); });
-        cells.set(key, input);
-        cell.appendChild(input);
-        row.appendChild(cell);
-      });
-      body.appendChild(row);
-    });
-    updateGroupChecks();
-    add(grid, header, body);
+    const grid = weeklyCheckboxGrid(BULK_PERIODS, bulk.slots, disabled, invalidatePreview, 'Períodos de tempo livre');
 
     const mode = el('select', 'bulk-input');
     Object.entries(BULK_TIMEOFF_MODES).forEach(function (entry) {
