@@ -2087,7 +2087,7 @@
 
   // ---------------------------------------------------------------- lessons (aulas) from the distribution
 
-  /** Card length limit: one shift has 6 periods (M1–M6, T1–T6, N1–N6). */
+  /** Card length limit: one shift has 6 periods (M1–M6, T1–T6, N0–N5). */
   const MAX_DURATION = 6;
   /** Up to this many periods a discipline stays one block; more is split in half. */
   const DEFAULT_BLOCK_MAX = 3;
