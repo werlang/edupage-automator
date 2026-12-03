@@ -99,6 +99,13 @@ sem turma ou grupo, com `metaclassroomidss: [["*teacher"]]`, sem sala fixa, na s
 e com `locked: false`. A prévia sinaliza colisões com aulas, horários bloqueados
 no tempo livre do professor e cartões de atendimento sem alocação.
 
+Na seleção manual, escolher o professor marca na grade os horários de atendimento que ele já
+tem no horário aberto. Ao aplicar, a grade vira o estado desejado: períodos marcados são criados
+e desmarcados são removidos. Num cartão compartilhado, o painel retira apenas o professor; quando
+ele é o último, remove a aula e seus cartões. Cartões que misturam períodos marcados e desmarcados
+(ou usam semanas específicas) não são divididos: ficam como pendência para ajuste manual. O
+desfazer restaura tanto as aulas criadas quanto as removidas.
+
 A confirmação relê os dados e compara as operações antes de escrever. O painel grava
 em lotes, verifica as aulas e os cartões e oferece desfazer o último lote na sessão,
 removendo apenas registros criados por ele que ainda correspondem ao backup.

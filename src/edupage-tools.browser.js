@@ -61,7 +61,9 @@
  *    (não troca: cartão alocado, ou aulas do par com professor/sala/termo diferentes). Relê o par antes de
  *    gravar; backup com progresso por bloco de envio; verify relendo o par inteiro; undo repetível.
  * 10. Atendimentos: converte o CSV legado ou a seleção manual em cartões individuais de um período,
- *     após conferir a grade, conflitos e atendimentos existentes.
+ *     após conferir a grade, conflitos e atendimentos existentes. Ao escolher o professor, a grade
+ *     já vem marcada com os atendimentos que ele tem no horário aberto; ao aplicar, os períodos
+ *     marcados são criados e os desmarcados são removidos (professor do cartão ou aula, se for só dele).
  *
  * Safety (AGENTS.md §2)
  * ---------------------
@@ -82,7 +84,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '1.31.1';
+  const VERSION = '1.31.3';
   const SIDE_PANEL = window.location.protocol === 'chrome-extension:' ? window.__eduToolsSidePanel : null;
   const ENDPOINT = '/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor';
   /** Fields re-read to prove that only `timeoff` changed. */
@@ -3997,9 +3999,10 @@
   function attendanceRequests(data, input, periods, issues, info, unmatched) {
     const teachers = data.teachers || [];
     if (!input.csv) {
-      if (!input.slots.length) return [];
+      if (!input.teacherId) return [];
       const teacher = teachers.find(function (row) { return String(row.id) === String(input.teacherId); });
       if (!teacher) { issues.push('Professor selecionado não encontrado no EduPage.'); return []; }
+      if (!input.slots.length) return [{ teacher: teacher, slots: [] }];
       const slots = input.slots.map(function (key) {
         const match = String(key).match(/^([0-4]):(\d+)$/);
         const period = match && periods.find(function (p) { return p.number === Number(match[2]); });
@@ -4088,12 +4091,122 @@
     return { occupied: occupied, unplaced: unplaced };
   }
 
+  /** Existing attendance slots of a teacher, as the manual grid keys (day:period) it uses. */
+  function attendanceTeacherSlots(data, teacherId) {
+    if (!data || !teacherId) return [];
+    const subjectIds = new Set((data.subjects || []).filter(function (subject) {
+      return /^atendimentos?$/.test(matchKey(subject.name));
+    }).map(function (subject) { return subject.id; }));
+    const periods = new Set(attendancePeriods(data).map(function (period) { return period.number; }));
+    const slots = new Set();
+    attendanceOccupancy(data, { id: null }).occupied.forEach(function (rows, key) {
+      const parts = key.split(':');
+      if (parts[0] !== String(teacherId) || !periods.has(Number(parts[2]))) return;
+      if (rows.some(function (row) { return subjectIds.has(row.lesson.subjectid); })) slots.add(parts[1] + ':' + parts[2]);
+    });
+    return Array.from(slots).sort(function (a, b) {
+      const left = a.split(':').map(Number), right = b.split(':').map(Number);
+      return left[0] - right[0] || left[1] - right[1];
+    });
+  }
+
+  /** Day/period keys covered by one placed card, or null when the open grid cannot represent it. */
+  function attendanceCardSlots(card, duration, periodNumbers) {
+    const period = Number(card.period);
+    if (!period || !/^[01]{5}$/.test(card.days || '')) return [];
+    const slots = [];
+    for (let day = 0; day < WEEKDAYS.length; day += 1) {
+      if (card.days.charAt(day) !== '1') continue;
+      for (let offset = 0; offset < (Number(duration) || 1); offset += 1) {
+        const number = period + offset;
+        if (!periodNumbers.has(number)) return null;
+        slots.push({ day: day, period: number });
+      }
+    }
+    return slots;
+  }
+
+  /**
+   * Attendance lessons the manual grid now excludes. A lesson is removed when every slot of its
+   * teacher is unchecked; a card that still has a checked slot cannot be split safely and is
+   * reported instead. Shared legacy cards keep the other teachers and only lose this one.
+   */
+  function attendanceRemovalPlan(data, subject, teacher, desired, periods, issues) {
+    const periodNumbers = new Set(periods.map(function (period) { return period.number; }));
+    const byNumber = new Map(periods.map(function (period) { return [period.number, period]; }));
+    const teacherName = teacher.name || teacher.short || teacher.id;
+    const removals = [];
+    data.lessons.filter(function (lesson) {
+      return lesson.subjectid === subject?.id &&
+        (lesson.teacherids || []).some(function (id) { return String(id) === String(teacher.id); });
+    }).forEach(function (lesson) {
+      const cards = data.cards.filter(function (card) { return card.lessonid === lesson.id; });
+      if (cards.some(function (card) { return (card.period || card.days) && card.weeks !== '1'; })) {
+        issues.push(teacherName + ': um cartão de atendimento usa semanas específicas; ele foi mantido.');
+        return;
+      }
+      const slots = [];
+      let visible = true;
+      cards.forEach(function (card) {
+        const covered = attendanceCardSlots(card, lesson.durationperiods, periodNumbers);
+        if (covered === null) { visible = false; return; }
+        covered.forEach(function (slot) {
+          if (!slots.some(function (other) { return other.day === slot.day && other.period === slot.period; })) slots.push(slot);
+        });
+      });
+      if (!visible) {
+        issues.push(teacherName + ': um cartão de atendimento usa um período fora da grade atual; ele foi mantido.');
+        return;
+      }
+      if (!slots.length) return;
+      const kept = slots.filter(function (slot) { return desired.has(slot.day + ':' + slot.period); });
+      if (kept.length === slots.length) return;
+      if (kept.length) {
+        const label = slots.map(function (slot) {
+          return WEEKDAYS[slot.day] + ' ' + byNumber.get(slot.period).label;
+        }).join(', ');
+        issues.push(teacherName + ': o cartão de ' + label +
+          ' mistura períodos marcados e desmarcados; ajuste esse cartão manualmente no EduPage.');
+        return;
+      }
+      const teacherIds = (lesson.teacherids || []).map(String);
+      const remaining = teacherIds.filter(function (id) { return id !== String(teacher.id); });
+      const removeLesson = remaining.length === 0;
+      if (removeLesson && (!cards.length || Number(lesson.count) !== cards.length)) {
+        const label = slots.map(function (slot) {
+          return WEEKDAYS[slot.day] + ' ' + byNumber.get(slot.period).label;
+        }).join(', ');
+        issues.push(teacherName + ': o atendimento de ' + label +
+          ' tem cartões inconsistentes; remova-o manualmente no EduPage.');
+        return;
+      }
+      removals.push({
+        teacherId: teacher.id, teacherName: teacherName,
+        lessonId: lesson.id, lessonBefore: lesson, cardsBefore: cards,
+        teacherIdsBefore: teacherIds, teacherIdsAfter: remaining,
+        removeLesson: removeLesson,
+        slots: slots.sort(function (a, b) { return a.day - b.day || a.period - b.period; }).map(function (slot) {
+          const period = byNumber.get(slot.period);
+          return { day: slot.day, period: slot.period, periodLabel: period.label,
+            starttime: period.starttime, endtime: period.endtime };
+        })
+      });
+    });
+    return removals;
+  }
+
+  /** Number of weekly slots a removal batch clears. */
+  function attendanceRemovalSlots(removals) {
+    return (removals || []).reduce(function (n, item) { return n + (item.slots || []).length; }, 0);
+  }
+
   /** Build the read-only preview and the exact operations, with references for server-generated IDs. */
   function buildAttendancePlan(data, input) {
     const issues = input.csv ? input.csv.issues.slice() : [];
-    const info = [], items = [], toCreate = [], existing = [], operations = [];
-    const p = { items: items, toCreate: toCreate, existing: existing, operations: operations, issues: issues, info: info,
-      subject: null, subjectToCreate: null, blocked: !!input.csv?.blocked, unmatched: [] };
+    const info = [], items = [], toCreate = [], toRemove = [], existing = [], operations = [];
+    const p = { items: items, toCreate: toCreate, toRemove: toRemove, removeSlots: 0, existing: existing,
+      operations: operations, issues: issues, info: info, subject: null, subjectToCreate: null,
+      blocked: !!input.csv?.blocked, unmatched: [] };
     if (p.blocked) return p;
     const periods = attendancePeriods(data);
     if (!['subjects', 'teachers', 'periods', 'lessons', 'cards'].every(function (key) { return Array.isArray(data[key]); }) || !periods.length) {
@@ -4108,7 +4221,8 @@
     const subjects = new Map(data.subjects.map(function (subject) { return [subject.id, subject]; }));
     const occupancy = attendanceOccupancy(data, p.subject);
     const seen = new Set();
-    attendanceRequests(data, input, periods, issues, info, p.unmatched).forEach(function (request) {
+    const requests = attendanceRequests(data, input, periods, issues, info, p.unmatched);
+    requests.forEach(function (request) {
       const teacher = request.teacher;
       const availability = expandBulkTimeoff(teacher.timeoff);
       request.slots.forEach(function (slot) {
@@ -4144,6 +4258,12 @@
       });
     });
 
+    if (!input.csv && requests.length === 1) {
+      attendanceRemovalPlan(data, p.subject, requests[0].teacher,
+        new Set(input.slots.map(String)), periods, issues).forEach(function (item) { toRemove.push(item); });
+      p.removeSlots = attendanceRemovalSlots(toRemove);
+    }
+
     if (toCreate.length && !p.subject) {
       p.subjectToCreate = { ...ATTENDANCE_SUBJECT };
       operations.push({ op: 'add', table: 'subjects', ref: 'new-subject', before: null, after: p.subjectToCreate });
@@ -4157,6 +4277,13 @@
       operations.push({ op: 'add', table: 'lessons', ref: key, subjectRef: p.subject ? null : 'new-subject', before: null, after: item.lesson });
       operations.push({ op: 'update', table: 'cards', lessonRef: key, before: null, after: item.card,
         slot: { label: item.periodLabel, starttime: item.starttime, endtime: item.endtime } });
+    });
+    toRemove.forEach(function (item) {
+      operations.push(item.removeLesson
+        ? { op: 'remove', table: 'lessons', lessonId: item.lessonId, before: item.lessonBefore, after: null }
+        : { op: 'update', table: 'lessons', lessonId: item.lessonId,
+            before: { id: item.lessonId, teacherids: item.teacherIdsBefore },
+            after: { id: item.lessonId, teacherids: item.teacherIdsAfter } });
     });
     return p;
   }
@@ -4191,6 +4318,37 @@
   function verifiedAttendanceCard(card, expected) {
     return !!card && String(card.period) === expected.period && card.days === expected.days && card.weeks === expected.weeks &&
       card.locked === expected.locked && !(card.classroomids || []).some(Boolean);
+  }
+
+  /** Compare every lesson field that removing/restoring a teacher must leave untouched. */
+  function sameAttendanceLessonCore(lesson, expected) {
+    return !!lesson && lesson.subjectid === expected.subjectid &&
+      Number(lesson.count) === Number(expected.count) && Number(lesson.durationperiods) === Number(expected.durationperiods) &&
+      JSON.stringify(lesson.classids || []) === JSON.stringify(expected.classids || []) &&
+      JSON.stringify(lesson.groupids || []) === JSON.stringify(expected.groupids || []) &&
+      JSON.stringify(lesson.metaclassroomidss || []) === JSON.stringify(expected.metaclassroomidss || []) &&
+      lesson.termsdefid === expected.termsdefid && lesson.weeksdefid === expected.weeksdefid &&
+      lesson.daysdefid === expected.daysdefid && (lesson.seminargroup || null) === (expected.seminargroup || null);
+  }
+
+  /** Writable lesson fields for re-adding a lesson deleted by the batch. */
+  function attendanceLessonRow(lesson) {
+    return { subjectid: lesson.subjectid, teacherids: lesson.teacherids, classids: lesson.classids || [],
+      groupids: lesson.groupids || [], count: lesson.count, durationperiods: lesson.durationperiods,
+      metaclassroomidss: lesson.metaclassroomidss || [], termsdefid: lesson.termsdefid,
+      weeksdefid: lesson.weeksdefid, daysdefid: lesson.daysdefid, seminargroup: lesson.seminargroup || null };
+  }
+
+  /** Card fields restored on the cards re-created with a deleted lesson. */
+  function attendanceCardRow(card) {
+    return { period: card.period, days: card.days, weeks: card.weeks, locked: !!card.locked,
+      classroomids: (card.classroomids || []).slice() };
+  }
+
+  /** Stable description of a card's placement, for verifying a restored set of cards. */
+  function attendanceCardState(card) {
+    return JSON.stringify([String(card.period || ''), card.days || '', card.weeks || '', !!card.locked,
+      (card.classroomids || []).slice().sort()]);
   }
 
   /** Stop an apply or undo when the open timetable no longer matches the confirmation. */
@@ -4229,15 +4387,40 @@
       const plan = buildAttendancePlan(fresh, S.attendanceInput);
       S.attendanceData = fresh;
       S.attendancePlan = plan;
-      if (plan.blocked || !plan.toCreate.length || JSON.stringify(plan.operations) !== JSON.stringify(approvedOperations)) {
+      if (plan.blocked || (!plan.toCreate.length && !plan.toRemove.length) ||
+          JSON.stringify(plan.operations) !== JSON.stringify(approvedOperations)) {
         throw new Error('O horário ou a seleção mudou desde a prévia. Confira o plano atualizado.');
       }
 
-      backup = { ...target, at: new Date().toISOString(), operations: approvedOperations, createdSubject: null, items: [],
+      backup = { ...target, at: new Date().toISOString(), operations: approvedOperations, createdSubject: null, items: [], removals: [],
         incomplete: true, uncertain: false };
       downloadJson('audit-atendimentos-before-' + fileStamp() + '.json', backup);
       S.attendanceBackup = backup;
       let subjectId = plan.subject?.id;
+
+      for (const item of plan.toRemove) {
+        backup.uncertain = true;
+        backup.removals.push(item);
+        if (item.removeLesson) {
+          await send({ op: 'remove', data: { table: 'lessons', ids: [item.lessonId] } });
+        } else {
+          await send({ op: 'update', data: { table: 'lessons', rows: [{ id: item.lessonId, teacherids: item.teacherIdsAfter }] } });
+        }
+        const afterRemoval = await fetchTables(ATTENDANCE_FIELDS);
+        assertAttendanceDocument(afterRemoval, target);
+        const lesson = afterRemoval.lessons.find(function (row) { return row.id === item.lessonId; });
+        const cards = afterRemoval.cards.filter(function (row) { return row.lessonid === item.lessonId; });
+        const verifyOk = item.removeLesson
+          ? !lesson && !cards.length
+          : !!lesson && JSON.stringify(lesson.teacherids) === JSON.stringify(item.teacherIdsAfter) &&
+            sameAttendanceLessonCore(lesson, item.lessonBefore);
+        S.audit.push({ at: new Date().toISOString(), action: item.removeLesson ? 'attendance-remove-lesson' : 'attendance-remove-teacher',
+          ...target, subjectId: subjectId, lessonId: item.lessonId, before: item.lessonBefore,
+          after: item.removeLesson ? null : { teacherids: item.teacherIdsAfter }, verifyOk: verifyOk });
+        if (!verifyOk) throw new Error('O atendimento ' + item.lessonId + ' não foi removido como esperado.');
+        backup.uncertain = false;
+      }
+
       if (plan.subjectToCreate) {
         backup.uncertain = true;
         const response = await send({ op: 'add', data: { table: 'subjects', rows: [plan.subjectToCreate] } });
@@ -4321,19 +4504,99 @@
           throw new Error('O atendimento ' + item.lessonId + ' mudou antes da conferência final.');
         }
       }
+      for (const item of backup.removals) {
+        const lesson = now.lessons.find(function (row) { return row.id === item.lessonId; });
+        const cards = now.cards.filter(function (row) { return row.lessonid === item.lessonId; });
+        const unchanged = item.removeLesson
+          ? !lesson && !cards.length
+          : !!lesson && JSON.stringify(lesson.teacherids) === JSON.stringify(item.teacherIdsAfter) &&
+            sameAttendanceLessonCore(lesson, item.lessonBefore);
+        if (!unchanged) throw new Error('O atendimento ' + item.lessonId + ' mudou antes da conferência final.');
+      }
       backup.incomplete = false;
       S.attendanceData = now;
       S.attendancePlan = buildAttendancePlan(now, S.attendanceInput);
-      S.message = { kind: 'ok', text: backup.items.length + ' atendimento(s) alocado(s) e conferido(s) no EduPage.' };
+      const createdCount = backup.items.length, removedCount = attendanceRemovalSlots(backup.removals);
+      S.message = { kind: 'ok', text: [
+        createdCount ? createdCount + ' atendimento(s) alocado(s)' : '',
+        removedCount ? removedCount + ' atendimento(s) removido(s)' : ''
+      ].filter(Boolean).join(' e ') + ' e conferido(s) no EduPage.' };
     } catch (e) {
       if (backup) {
-        S.audit.push({ at: new Date().toISOString(), action: 'attendance-create', ...target, after: backup, verifyOk: false, error: e.message });
+        S.audit.push({ at: new Date().toISOString(), action: 'attendance-sync', ...target, after: backup, verifyOk: false, error: e.message });
         downloadJson('audit-atendimentos-progress-' + fileStamp() + '.json', backup);
       }
-      S.message = { kind: 'error', text: 'Atendimentos: ' + e.message + (backup ? ' Consulte o relatório ou use Desfazer para as criações identificadas.' : '') };
+      S.message = { kind: 'error', text: 'Atendimentos: ' + e.message + (backup ? ' Consulte o relatório ou use Desfazer para as alterações identificadas.' : '') };
     } finally {
       S.busy = false;
       render();
+    }
+  }
+
+  /** Restore the card placements of a lesson re-created by undo. */
+  async function restoreAttendanceCards(item, lessonId) {
+    const now = await fetchTables({ lessons: ATTENDANCE_FIELDS.lessons, cards: ATTENDANCE_FIELDS.cards });
+    const cards = now.cards.filter(function (row) { return row.lessonid === lessonId; });
+    if (cards.length < item.cardsBefore.length) throw new Error('O atendimento restaurado não tem todos os cartões.');
+    await send({ op: 'update', data: { table: 'cards', rows: item.cardsBefore.map(function (card, index) {
+      return { id: cards[index].id, ...attendanceCardRow(card) };
+    }) } });
+  }
+
+  /** Undo one lesson deletion; the new lesson id stays in the backup so a retry does not duplicate it. */
+  async function restoreAttendanceRemovedLesson(item) {
+    let now = await fetchTables(ATTENDANCE_FIELDS);
+    if (item.restoredId) {
+      const restored = now.lessons.find(function (row) { return row.id === item.restoredId; });
+      if (!restored || !sameAttendanceLessonCore(restored, item.lessonBefore)) {
+        throw new Error('O atendimento ' + item.lessonId + ' mudou antes de desfazer.');
+      }
+    } else {
+      const original = now.lessons.find(function (row) { return row.id === item.lessonId; });
+      if (original) {
+        if (!sameAttendanceLessonCore(original, item.lessonBefore)) {
+          throw new Error('O atendimento ' + item.lessonId + ' mudou antes de desfazer.');
+        }
+        return;
+      }
+      const response = await send({ op: 'add', data: { table: 'lessons', rows: [attendanceLessonRow(item.lessonBefore)] } });
+      const ids = response.r?.data;
+      const id = Array.isArray(ids) && ids[0];
+      if (!Array.isArray(ids) || ids.length !== 1 || typeof id !== 'string' || !id ||
+          now.lessons.some(function (row) { return row.id === id; })) {
+        throw new Error('O EduPage não devolveu um novo ID ao restaurar o atendimento.');
+      }
+      item.restoredId = id;
+      now = await fetchTables(ATTENDANCE_FIELDS);
+      const created = now.lessons.find(function (row) { return row.id === id; });
+      if (!created || !sameAttendanceLessonCore(created, item.lessonBefore)) {
+        throw new Error('O atendimento restaurado não confere com o backup.');
+      }
+    }
+    await restoreAttendanceCards(item, item.restoredId);
+  }
+
+  /** Undo one teacher removal, skipping a lesson that already has the teacher back. */
+  async function restoreAttendanceRemovedTeacher(item) {
+    let now = await fetchTables(ATTENDANCE_FIELDS);
+    const lesson = now.lessons.find(function (row) { return row.id === item.lessonId; });
+    if (!lesson) throw new Error('O atendimento ' + item.lessonId + ' não existe mais.');
+    if (JSON.stringify(lesson.teacherids) === JSON.stringify(item.teacherIdsBefore)) {
+      if (!sameAttendanceLessonCore(lesson, item.lessonBefore)) {
+        throw new Error('O atendimento ' + item.lessonId + ' mudou antes de desfazer.');
+      }
+      return;
+    }
+    if (JSON.stringify(lesson.teacherids) !== JSON.stringify(item.teacherIdsAfter) ||
+        !sameAttendanceLessonCore(lesson, item.lessonBefore)) {
+      throw new Error('O atendimento ' + item.lessonId + ' mudou antes de desfazer.');
+    }
+    await send({ op: 'update', data: { table: 'lessons', rows: [{ id: item.lessonId, teacherids: item.teacherIdsBefore }] } });
+    now = await fetchTables(ATTENDANCE_FIELDS);
+    const restored = now.lessons.find(function (row) { return row.id === item.lessonId; });
+    if (!restored || JSON.stringify(restored.teacherids) !== JSON.stringify(item.teacherIdsBefore) ||
+        !sameAttendanceLessonCore(restored, item.lessonBefore)) {
+      throw new Error('O atendimento ' + item.lessonId + ' não foi restaurado como esperado.');
     }
   }
 
@@ -4372,6 +4635,31 @@
         throw new Error('Ainda há aulas ou cartões do lote no EduPage.');
       }
 
+      for (const item of backup.removals || []) {
+        if (item.removeLesson) await restoreAttendanceRemovedLesson(item);
+        else await restoreAttendanceRemovedTeacher(item);
+      }
+      if ((backup.removals || []).length) {
+        now = await fetchTables(fields);
+        assertAttendanceDocument(now, backup);
+        if (now.lessons.some(function (l) { return undone.has(l.id); }) || now.cards.some(function (c) { return undone.has(c.lessonid); })) {
+          throw new Error('Ainda há aulas ou cartões do lote no EduPage.');
+        }
+        for (const item of backup.removals) {
+          const lesson = now.lessons.find(function (row) {
+            return row.id === (item.removeLesson ? item.restoredId : item.lessonId);
+          });
+          const cards = item.removeLesson
+            ? now.cards.filter(function (row) { return row.lessonid === item.restoredId; }) : [];
+          const restored = item.removeLesson
+            ? !!lesson && sameAttendanceLessonCore(lesson, item.lessonBefore) &&
+              JSON.stringify(cards.map(attendanceCardState).sort()) === JSON.stringify(item.cardsBefore.map(attendanceCardState).sort())
+            : !!lesson && JSON.stringify(lesson.teacherids) === JSON.stringify(item.teacherIdsBefore) &&
+              sameAttendanceLessonCore(lesson, item.lessonBefore);
+          if (!restored) throw new Error('O atendimento ' + item.lessonId + ' não foi restaurado como esperado.');
+        }
+      }
+
       let keptSubject = false;
       if (backup.createdSubject) {
         const id = backup.createdSubject.id;
@@ -4391,13 +4679,21 @@
         }
       }
 
+      const restoredCount = attendanceRemovalSlots(backup.removals);
+      const undoneCount = backup.items.length;
+      const done = [];
+      if (undoneCount) done.push(undoneCount + ' criação(ões) removida(s)');
+      if (restoredCount) done.push(restoredCount + ' atendimento(s) restaurado(s)');
       S.audit.push({ at: new Date().toISOString(), action: 'attendance-undo', ttgpid: backup.ttgpid, doc: backup.doc,
-        before: backup, after: { lessonIds: [], keptSubject: keptSubject }, verifyOk: !backup.uncertain });
+        before: backup, after: { lessonIds: [], restored: (backup.removals || []).map(function (item) {
+          return { lessonId: item.lessonId, restoredId: item.restoredId || null };
+        }), keptSubject: keptSubject }, verifyOk: !backup.uncertain });
       S.attendanceData = now;
       S.attendancePlan = buildAttendancePlan(now, S.attendanceInput);
       S.attendanceBackup = null;
       S.message = { kind: backup.uncertain ? 'error' : 'ok',
-        text: 'Atendimentos identificados removidos e conferidos.' + (keptSubject ? ' A disciplina foi preservada.' : '') +
+        text: 'Lote desfeito: ' + (done.join(' e ') || 'nenhuma alteração identificada') + '.' +
+          (keptSubject ? ' A disciplina foi preservada.' : '') +
           (backup.uncertain ? ' Confira no EduPage a etapa sem resposta completa antes de repetir o lote.' : '') };
     } catch (e) {
       S.message = { kind: 'error', text: 'Desfazer atendimentos: ' + e.message };
@@ -4984,8 +5280,12 @@
         return;
       case 'applyAttendance': {
         const p = S.attendancePlan;
-        if (locked() || !p || p.blocked || !p.toCreate.length || S.attendanceBackup?.incomplete) return;
-        return ask('applyAttendance', 'Criar e alocar os ' + p.toCreate.length + ' atendimento(s) da prévia em "' +
+        if (locked() || !p || p.blocked || (!p.toCreate.length && !p.removeSlots) || S.attendanceBackup?.incomplete) return;
+        const parts = [];
+        if (p.toCreate.length) parts.push('criar e alocar ' + p.toCreate.length + ' atendimento(s)');
+        if (p.removeSlots) parts.push('remover ' + p.removeSlots + ' atendimento(s)');
+        const text = parts.join(' e ');
+        return ask('applyAttendance', text.charAt(0).toUpperCase() + text.slice(1) + ' da prévia em "' +
           S.docName + '" (' + S.ttgpid + ')?', p.operations);
       }
       case 'undoAttendance':
@@ -5326,7 +5626,7 @@
     if (id === 'meetings' && Object.keys(S.meetingPlans).length) { const n = Object.keys(S.meetingPlans).filter(function (k) { return S.meetingPlans[k] && S.meetingPlans[k].changes.length; }).length; return [n || '✓', n ? 'warn' : 'ok']; }
     if (id === 'attendance' && S.attendancePlan) {
       const p = S.attendancePlan;
-      const n = p.toCreate.length;
+      const n = p.toCreate.length + p.removeSlots;
       return [n || (p.issues.length ? '!' : '✓'), n || p.issues.length ? 'warn' : 'ok'];
     }
     if (id === 'prev' && S.prevPlan) { const n = prevToSwitch().length; return [n || '✓', n ? 'warn' : 'ok']; }
@@ -6069,7 +6369,7 @@
       const teacher = control.select;
       teacher.addEventListener('change', function () {
         S.attendanceInput.teacherId = teacher.value;
-        S.attendanceInput.slots = [];
+        S.attendanceInput.slots = attendanceTeacherSlots(S.attendanceData, teacher.value);
         S.attendancePlan = null;
         S.message = null;
         render();
@@ -6086,7 +6386,7 @@
           preview.disabled = disabled || !slots.size;
           review.replaceChildren();
         }, 'Períodos de atendimento');
-        add(UI.body, el('p', 'lede', 'Marque os períodos semanais de atendimento.'), grid, preview);
+        add(UI.body, el('p', 'lede', 'Os atendimentos já alocados para o professor vêm marcados; ajuste os períodos e confira.'), grid, preview);
       }
     }
     add(UI.body, review, S.attendanceBackup
@@ -6124,21 +6424,33 @@
       });
     }, S.attendanceMappingOpen) : null;
     if (teacherLinks) teacherLinks.addEventListener('toggle', function () { S.attendanceMappingOpen = teacherLinks.open; });
-    add(section, kpis([
-      [p.toCreate.length, 'a alocar', p.toCreate.length ? 'warn' : 'ok'],
-      [p.existing.length, 'já alocados', 'ok'],
-      [p.issues.length, 'pendências', p.issues.length ? 'warn' : 'ok']
-    ]), warningsFold([['Pendências', p.issues], ['Informações', p.info]]),
+    const removalRows = p.toRemove.flatMap(function (item) {
+      return item.slots.map(function (slot) {
+        return { teacherName: item.teacherName, day: slot.day, periodLabel: slot.periodLabel,
+          starttime: slot.starttime, endtime: slot.endtime };
+      });
+    });
+    const kpiRows = [[p.toCreate.length, 'a alocar', p.toCreate.length ? 'warn' : 'ok']];
+    if (p.removeSlots) kpiRows.push([p.removeSlots, 'a remover', 'warn']);
+    kpiRows.push([p.existing.length, 'já alocados', 'ok'], [p.issues.length, 'pendências', p.issues.length ? 'warn' : 'ok']);
+    const work = p.toCreate.length || p.removeSlots;
+    const actionLabel = p.toCreate.length && p.removeSlots ? 'Alocar ' + p.toCreate.length + ' e remover ' + p.removeSlots
+      : p.toCreate.length ? 'Alocar ' + p.toCreate.length + ' atendimento(s)'
+      : 'Remover ' + p.removeSlots + ' atendimento(s)';
+    add(section, kpis(kpiRows), warningsFold([['Pendências', p.issues], ['Informações', p.info]]),
     teacherLinks,
     p.toCreate.length ? fold('Atendimentos a alocar', p.toCreate.length, function (body) {
       if (p.subjectToCreate) add(body, el('p', 'lede', 'Criar disciplina Atendimento.'));
       add(body, table(['Professor', 'Dia', 'Período'], rows(p.toCreate), ['48%', '18%', '34%']));
     }, true) : null,
+    p.toRemove.length ? fold('Atendimentos a remover', p.removeSlots, function (body) {
+      add(body, table(['Professor', 'Dia', 'Período'], rows(removalRows), ['48%', '18%', '34%']));
+    }, true) : null,
     p.existing.length ? fold('Atendimentos já alocados', p.existing.length, function (body) {
       add(body, table(['Professor', 'Dia', 'Período'], rows(p.existing), ['48%', '18%', '34%']));
     }) : null,
-    p.toCreate.length && !p.blocked && !S.attendanceBackup?.incomplete
-      ? button('Alocar ' + p.toCreate.length + ' atendimento(s)', 'applyAttendance', 'primary', locked()) : null);
+    work && !p.blocked && !S.attendanceBackup?.incomplete
+      ? button(actionLabel, 'applyAttendance', 'primary', locked()) : null);
     return section;
   }
 

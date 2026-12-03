@@ -21,7 +21,7 @@ O painel usa os formatos de [importação documentados](.agents/skills/edupage-c
 Em **Aulas → Atendimentos**, escolha **Importar CSV** ou **Preencher por professor**.
 
 - **CSV do formulário**. Use as colunas de carimbo de data/hora, e-mail ou nome de usuário e uma coluna por período identificada pelo intervalo, como `MANHÃ [M1] 07:30 - 08:15`. Cada célula lista os dias marcados, como `SEG, QUA`. O painel usa a resposta mais recente e permite vincular logins que não tenham correspondência automática.
-- **Preenchimento manual**. Selecione o professor e marque os períodos na grade. Clique em **Conferir atendimentos**.
+- **Preenchimento manual**. Ao selecionar o professor, os horários de atendimento que ele já tem no horário aberto vêm marcados na grade. Ao conferir e aplicar, os períodos marcados são criados e os desmarcados são removidos; ajuste a grade e clique em **Conferir atendimentos**.
 
 A prévia mostra novos horários, cartões existentes e pendências. Após sua confirmação, o painel cria cartões individuais da disciplina **Atendimento**, sem turma e sem sala fixa. **Desfazer último lote** fica disponível na sessão do painel.
 
