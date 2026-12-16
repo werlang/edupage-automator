@@ -1,0 +1,677 @@
+{
+  "schemaVersion": 1,
+  "ttgpid": "1001",
+  "targetOrigin": "https://escola.edupage.org",
+  "extensionVersion": "1.32.0",
+  "proposalId": "Ab12Cd34Ef56Gh",
+  "proposalHash": "9391f36155658c22c70676249e6229237a08c6152f774ffdc65e1bcdd80d6e30",
+  "proposal": {
+    "id": "Ab12Cd34Ef56Gh",
+    "publicId": "Ab12Cd34Ef56Gh",
+    "date": "2030-03-10",
+    "status": "accepted",
+    "fullyAccepted": true,
+    "reviewFlow": "professor",
+    "reviewBypass": null,
+    "acceptedAt": "2030-03-10T12:00:00.000Z",
+    "proposalHash": "9391f36155658c22c70676249e6229237a08c6152f774ffdc65e1bcdd80d6e30",
+    "professors": [
+      {
+        "id": "prof-fict-1",
+        "status": "accepted"
+      },
+      {
+        "id": "prof-fict-2",
+        "status": "accepted"
+      }
+    ],
+    "modifiedCards": [
+      {
+        "id": "card-prof-1",
+        "subject": {
+          "id": "subj-1",
+          "name": "Disciplina Fictícia A",
+          "short": "DIFA"
+        },
+        "className": {
+          "id": "class-1",
+          "name": "TUR-FIC-1"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-2",
+            "name": "Docente Fictício B"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-1",
+            "name": "Sala Fictícia 1"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "19:00",
+        "endtime": "19:45",
+        "group": null,
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null,
+        "originalState": {
+          "subject": {
+            "id": "subj-1",
+            "name": "Disciplina Fictícia A",
+            "short": "DIFA"
+          },
+          "className": {
+            "id": "class-1",
+            "name": "TUR-FIC-1"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-1",
+              "name": "Docente Fictício A"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-1",
+              "name": "Sala Fictícia 1"
+            }
+          ],
+          "dayOfWeek": 2,
+          "starttime": "19:00",
+          "endtime": "19:45",
+          "group": null
+        }
+      },
+      {
+        "id": "card-classroom-2",
+        "subject": {
+          "id": "subj-2",
+          "name": "Disciplina Fictícia B",
+          "short": "DIFB"
+        },
+        "className": {
+          "id": "class-1",
+          "name": "TUR-FIC-1"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-3",
+            "name": "Docente Fictício C"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-2",
+            "name": "Sala Fictícia 2"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "19:45",
+        "endtime": "20:30",
+        "group": null,
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null,
+        "originalState": {
+          "subject": {
+            "id": "subj-2",
+            "name": "Disciplina Fictícia B",
+            "short": "DIFB"
+          },
+          "className": {
+            "id": "class-1",
+            "name": "TUR-FIC-1"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-3",
+              "name": "Docente Fictício C"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-1",
+              "name": "Sala Fictícia 1"
+            }
+          ],
+          "dayOfWeek": 2,
+          "starttime": "19:45",
+          "endtime": "20:30",
+          "group": null
+        }
+      },
+      {
+        "id": "card-time-3",
+        "subject": {
+          "id": "subj-3",
+          "name": "Disciplina Fictícia C",
+          "short": "DIFC"
+        },
+        "className": {
+          "id": "class-2",
+          "name": "TUR-FIC-2"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-4",
+            "name": "Docente Fictício D"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-3",
+            "name": "Sala Fictícia 3"
+          }
+        ],
+        "dayOfWeek": 3,
+        "starttime": "19:00",
+        "endtime": "19:45",
+        "group": null,
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null,
+        "originalState": {
+          "subject": {
+            "id": "subj-3",
+            "name": "Disciplina Fictícia C",
+            "short": "DIFC"
+          },
+          "className": {
+            "id": "class-2",
+            "name": "TUR-FIC-2"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-4",
+              "name": "Docente Fictício D"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-3",
+              "name": "Sala Fictícia 3"
+            }
+          ],
+          "dayOfWeek": 2,
+          "starttime": "19:00",
+          "endtime": "19:45",
+          "group": null
+        }
+      },
+      {
+        "id": "card-swap-4a",
+        "subject": {
+          "id": "subj-4",
+          "name": "Disciplina Fictícia D",
+          "short": "DIFD"
+        },
+        "className": {
+          "id": "class-3",
+          "name": "TUR-FIC-3"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-5",
+            "name": "Docente Fictício E"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-1",
+            "name": "Sala Fictícia 1"
+          }
+        ],
+        "dayOfWeek": 3,
+        "starttime": "19:45",
+        "endtime": "20:30",
+        "group": null,
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null,
+        "originalState": {
+          "subject": {
+            "id": "subj-4",
+            "name": "Disciplina Fictícia D",
+            "short": "DIFD"
+          },
+          "className": {
+            "id": "class-3",
+            "name": "TUR-FIC-3"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-5",
+              "name": "Docente Fictício E"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-1",
+              "name": "Sala Fictícia 1"
+            }
+          ],
+          "dayOfWeek": 2,
+          "starttime": "19:45",
+          "endtime": "20:30",
+          "group": null
+        }
+      },
+      {
+        "id": "card-swap-5b",
+        "subject": {
+          "id": "subj-5",
+          "name": "Disciplina Fictícia E",
+          "short": "DIFE"
+        },
+        "className": {
+          "id": "class-3",
+          "name": "TUR-FIC-3"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-5",
+            "name": "Docente Fictício E"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-3",
+            "name": "Sala Fictícia 3"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "19:45",
+        "endtime": "20:30",
+        "group": null,
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null,
+        "originalState": {
+          "subject": {
+            "id": "subj-5",
+            "name": "Disciplina Fictícia E",
+            "short": "DIFE"
+          },
+          "className": {
+            "id": "class-3",
+            "name": "TUR-FIC-3"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-5",
+              "name": "Docente Fictício E"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-3",
+              "name": "Sala Fictícia 3"
+            }
+          ],
+          "dayOfWeek": 3,
+          "starttime": "19:45",
+          "endtime": "20:30",
+          "group": null
+        }
+      }
+    ]
+  },
+  "unsupportedProposal": {
+    "id": "Zz98Yx76Wv54Ut",
+    "publicId": "Zz98Yx76Wv54Ut",
+    "date": "2030-03-10",
+    "status": "accepted",
+    "fullyAccepted": true,
+    "reviewFlow": "coordinator_approver",
+    "reviewBypass": null,
+    "acceptedAt": "2030-03-10T12:00:00.000Z",
+    "proposalHash": "c3b880de01f1d139609d030093e059eff8828d7a84c045c077cb218f2d685b6c",
+    "professors": [
+      {
+        "id": "prof-fict-1",
+        "status": "accepted"
+      },
+      {
+        "id": "coord-fict-1",
+        "reviewerType": "coordinator",
+        "status": "accepted"
+      }
+    ],
+    "modifiedCards": [
+      {
+        "id": "card-removed-1",
+        "subject": {
+          "id": "subj-u1",
+          "name": "Disciplina Fictícia U1",
+          "short": "DIFU1"
+        },
+        "className": {
+          "id": "class-1",
+          "name": "TUR-FIC-1"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-1",
+            "name": "Docente Fictício A"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-1",
+            "name": "Sala Fictícia 1"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "19:00",
+        "endtime": "19:45",
+        "group": null,
+        "removed": true,
+        "originalState": {
+          "subject": {
+            "id": "subj-u1",
+            "name": "Disciplina Fictícia U1",
+            "short": "DIFU1"
+          },
+          "className": {
+            "id": "class-1",
+            "name": "TUR-FIC-1"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-1",
+              "name": "Docente Fictício A"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-1",
+              "name": "Sala Fictícia 1"
+            }
+          ],
+          "dayOfWeek": 2,
+          "starttime": "19:00",
+          "endtime": "19:45",
+          "group": null
+        }
+      },
+      {
+        "id": "card-split-root-2",
+        "subject": {
+          "id": "subj-u2",
+          "name": "Disciplina Fictícia U2",
+          "short": "DIFU2"
+        },
+        "className": {
+          "id": "class-1",
+          "name": "TUR-FIC-1"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-1",
+            "name": "Docente Fictício A"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-1",
+            "name": "Sala Fictícia 1"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "19:00",
+        "endtime": "19:45",
+        "group": null,
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null,
+        "originalState": {
+          "subject": {
+            "id": "subj-u2",
+            "name": "Disciplina Fictícia U2",
+            "short": "DIFU2"
+          },
+          "className": {
+            "id": "class-1",
+            "name": "TUR-FIC-1"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-1",
+              "name": "Docente Fictício A"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-1",
+              "name": "Sala Fictícia 1"
+            }
+          ],
+          "dayOfWeek": 2,
+          "starttime": "19:00",
+          "endtime": "20:30",
+          "group": null
+        }
+      },
+      {
+        "id": "card-split-child-3",
+        "parentCardId": "card-split-root-2",
+        "subject": {
+          "id": "subj-u2",
+          "name": "Disciplina Fictícia U2",
+          "short": "DIFU2"
+        },
+        "className": {
+          "id": "class-1",
+          "name": "TUR-FIC-1"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-1",
+            "name": "Docente Fictício A"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-1",
+            "name": "Sala Fictícia 1"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "20:30",
+        "endtime": "21:15",
+        "group": null,
+        "removed": false,
+        "isNew": true
+      },
+      {
+        "id": "card-group-4",
+        "subject": {
+          "id": "subj-u3",
+          "name": "Disciplina Fictícia U3",
+          "short": "DIFU3"
+        },
+        "className": {
+          "id": "class-1",
+          "name": "TUR-FIC-1"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-1",
+            "name": "Docente Fictício A"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-1",
+            "name": "Sala Fictícia 1"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "19:00",
+        "endtime": "19:45",
+        "group": "Grupo 1",
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null,
+        "originalState": {
+          "subject": {
+            "id": "subj-u3",
+            "name": "Disciplina Fictícia U3",
+            "short": "DIFU3"
+          },
+          "className": {
+            "id": "class-1",
+            "name": "TUR-FIC-1"
+          },
+          "professor": [
+            {
+              "id": "prof-fict-1",
+              "name": "Docente Fictício A"
+            }
+          ],
+          "classroom": [
+            {
+              "id": "room-1",
+              "name": "Sala Fictícia 1"
+            }
+          ],
+          "dayOfWeek": 2,
+          "starttime": "19:00",
+          "endtime": "19:45",
+          "group": null
+        }
+      },
+      {
+        "id": "card-snapshot-5",
+        "subject": {
+          "id": "subj-u4",
+          "name": "Disciplina Fictícia U4",
+          "short": "DIFU4"
+        },
+        "className": {
+          "id": "class-1",
+          "name": "TUR-FIC-1"
+        },
+        "professor": [
+          {
+            "id": "prof-fict-1",
+            "name": "Docente Fictício A"
+          }
+        ],
+        "classroom": [
+          {
+            "id": "room-1",
+            "name": "Sala Fictícia 1"
+          }
+        ],
+        "dayOfWeek": 2,
+        "starttime": "19:00",
+        "endtime": "19:45",
+        "group": null,
+        "removed": false,
+        "isNew": false,
+        "parentCardId": null
+      }
+    ]
+  },
+  "startRequest": {
+    "proposalId": "Ab12Cd34Ef56Gh",
+    "idempotencyKey": "idem-contract-fict-0001",
+    "ttgpid": "1001",
+    "targetOrigin": "https://escola.edupage.org",
+    "extensionVersion": "1.32.0"
+  },
+  "completeReceipt": {
+    "schemaVersion": 1,
+    "proposalId": "Ab12Cd34Ef56Gh",
+    "proposalHash": "9391f36155658c22c70676249e6229237a08c6152f774ffdc65e1bcdd80d6e30",
+    "ttgpid": "1001",
+    "targetOrigin": "https://escola.edupage.org",
+    "operatorConfirmedAt": "2030-03-10T12:30:00.000Z",
+    "operatorSavedInTT": true,
+    "backupCreated": true,
+    "operationsCount": 5,
+    "operationsSummary": [
+      {
+        "entryIndex": 0,
+        "kind": "modified",
+        "lessonId": "*l-1",
+        "cardIds": [
+          "*k-1"
+        ],
+        "changedFields": [
+          "teacherids"
+        ],
+        "verified": true
+      },
+      {
+        "entryIndex": 1,
+        "kind": "modified",
+        "lessonId": "*l-2",
+        "cardIds": [
+          "*k-2"
+        ],
+        "changedFields": [
+          "metaclassroomidss",
+          "classroomids"
+        ],
+        "verified": true
+      },
+      {
+        "entryIndex": 2,
+        "kind": "modified",
+        "lessonId": "*l-3",
+        "cardIds": [
+          "*k-3"
+        ],
+        "changedFields": [
+          "days"
+        ],
+        "verified": true
+      },
+      {
+        "entryIndex": 3,
+        "kind": "modified",
+        "lessonId": "*l-4",
+        "cardIds": [
+          "*k-4"
+        ],
+        "changedFields": [
+          "days"
+        ],
+        "verified": true
+      },
+      {
+        "entryIndex": 4,
+        "kind": "modified",
+        "lessonId": "*l-5",
+        "cardIds": [
+          "*k-5"
+        ],
+        "changedFields": [
+          "days"
+        ],
+        "verified": true
+      }
+    ],
+    "verification": {
+      "allVerified": true,
+      "checkedFieldsCount": 6,
+      "verifiedAt": "2030-03-10T12:20:00.000Z"
+    },
+    "extensionVersion": "1.32.0",
+    "receiptHash": "0da54ffc3a7ba6a1160255ce718cad45dc71f23ea40ef4a098e39a79f168c2e0"
+  },
+  "failRequest": {
+    "proposalId": "Ab12Cd34Ef56Gh",
+    "executionId": "ExecFict000001",
+    "idempotencyKey": "idem-contract-fict-0001",
+    "stage": "write",
+    "errorCode": "EDUPAGE_WRITE_ERROR",
+    "errorSummary": "Falha fictícia ao gravar lote de cartões no TT.",
+    "partialWriteOccurred": true,
+    "backupAvailable": true
+  }
+}
