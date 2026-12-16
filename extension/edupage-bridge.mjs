@@ -94,20 +94,29 @@ async function inEditor(expectedUrl, expectedTtgpid, desc) {
   if (!hash) return { error: 'Sessão do EduPage indisponível. Entre novamente no editor e reconecte o painel.' };
   if (desc === null) return { ttgpid };
 
+  let timeoutId = null;
+  const controller = new AbortController();
   try {
     const endpoint = new URL('/timetable/app/server/ttdoc.js?__func=ttuidocDBIAccessor', current.origin);
+    timeoutId = setTimeout(() => controller.abort(), 20000);
     const response = await window.fetch(endpoint.href, {
       method: 'POST',
       credentials: 'same-origin',
       redirect: 'error',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body: JSON.stringify({ __args: [null, Number(ttgpid), desc], __gsh: hash.trim() })
+      body: JSON.stringify({ __args: [null, Number(ttgpid), desc], __gsh: hash.trim() }),
+      signal: controller.signal
     });
     if (!response.ok) return { error: 'EduPage respondeu com HTTP ' + response.status + '.' };
     const json = await response.json();
     return { json };
-  } catch {
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      return { error: 'Tempo esgotado (20 s) aguardando resposta do EduPage. Confira a sessão e o horário antes de tentar novamente.' };
+    }
     return { error: 'Falha na comunicação com o EduPage. Confira a sessão e o horário antes de tentar novamente.' };
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
   }
 }
 

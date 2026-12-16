@@ -14,12 +14,23 @@ function mockChrome(t, {
   url = editor + '?ttgpid=321',
   edupage = { gsh: 'abc12345' },
   scripts = [],
-  response = { ok: true, json: async () => ({ r: { tables: [] } }) }
+  response = { ok: true, json: async () => ({ r: { tables: [] } }) },
+  fetchImpl = null
 } = {}) {
   const injections = [];
   const requests = [];
   const document = { id: 'content-1', url };
   const sessionStorage = { getItem: () => null };
+  const timers = { calls: [], nextId: 1 };
+  const setTimeoutImpl = (fn, ms) => {
+    const id = timers.nextId++;
+    timers.calls.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  const clearTimeoutImpl = (id) => {
+    const timer = timers.calls.find((entry) => entry.id === id);
+    if (timer) timer.cleared = true;
+  };
   const previous = globalThis.chrome;
   t.after(() => { globalThis.chrome = previous; });
   globalThis.chrome = {
@@ -33,11 +44,15 @@ function mockChrome(t, {
         const result = await vm.runInNewContext(code, {
           args: structuredClone(injection.args),
           URL,
+          AbortController: globalThis.AbortController,
+          setTimeout: setTimeoutImpl,
+          clearTimeout: clearTimeoutImpl,
           window: {
             location: { href: document.url },
             EduPage: edupage,
             async fetch(url, init) {
               requests.push({ url, ...init });
+              if (fetchImpl) return fetchImpl(url, init);
               return response;
             }
           },
@@ -48,7 +63,7 @@ function mockChrome(t, {
       }
     }
   };
-  return { document, injections, requests };
+  return { document, injections, requests, timers };
 }
 
 test('editor eligibility excludes lookalike domains, insecure URLs and other pages', () => {
@@ -85,6 +100,37 @@ test('reads through the selected main document and same-origin accessor without 
   assert.deepEqual(JSON.parse(request.body), {
     __args: [null, 321, fetchTeachers], __gsh: 'abc12345'
   });
+  assert.ok(request.signal instanceof globalThis.AbortSignal);
+  assert.equal(harness.timers.calls.length, 1);
+  assert.equal(harness.timers.calls[0].ms, 20000);
+  assert.equal(harness.timers.calls[0].cleared, true);
+});
+
+test('inEditor enforces the 20 s timeout with AbortController and a clear timeout message', async (t) => {
+  let capturedSignal = null;
+  const harness = mockChrome(t, {
+    fetchImpl(url, init) {
+      capturedSignal = init.signal;
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        }, { once: true });
+      });
+    }
+  });
+  const connection = await connectEduPage({ id: 42, url: harness.document.url });
+  const pending = sendEduPage(connection, fetchTeachers);
+  await Promise.resolve();
+
+  assert.equal(harness.timers.calls.length, 1);
+  assert.equal(harness.timers.calls[0].ms, 20000);
+  assert.ok(capturedSignal);
+  assert.equal(capturedSignal.aborted, false);
+
+  harness.timers.calls[0].fn();
+  await assert.rejects(pending, /Tempo esgotado \(20 s\)/);
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(harness.timers.calls[0].cleared, true);
 });
 
 test('reads the document and hash from existing page fallbacks', async (t) => {
