@@ -486,3 +486,147 @@ test('blocks time change with STALE_ORIGINAL_STATE when card moved from X to Z',
     assert.equal(result.canExecute, false);
     assert.ok(result.blockers.some(blocker => blocker.code === 'STALE_ORIGINAL_STATE'));
 });
+
+test('multi-slot classroom replacement keeps slot order and patches the replaced slot', () => {
+    const tables = makeTables();
+    tables.classrooms.push(
+        { id: '*50', name: 'S02', short: 'S02' },
+        { id: '*62', name: 'Lab B', short: 'Lab B' },
+        { id: '*69', name: 'Lab A', short: 'Lab A' },
+        { id: '*82', name: 'S05', short: 'S05' },
+    );
+    tables.lessons[0].metaclassroomidss = [['*subject'], ['*69', '*62']];
+    tables.lessons[0].classroomidss = [['*82'], ['*69', '*62']];
+    tables.cards[0].classroomids = ['*82', '*69'];
+
+    const result = resolveProposal(makeNormalized([
+        makeEntry({
+            original: {
+                slot: { day: 'QUA', start: '19:00', end: '19:45' },
+                professors: ['Docente A'],
+                classrooms: ['Lab A', 'S05'], // reversed order vs card.classroomids
+            },
+            changes: [{ type: 'classroom', removed: ['S05'], added: ['S02'] }],
+        }),
+    ]), tables);
+
+    assert.equal(result.canExecute, true);
+    const op = result.operations[0];
+    assert.deepEqual(op.cardPatches[0].before.classroomids, ['*82', '*69']);
+    assert.deepEqual(op.cardPatches[0].after.classroomids, ['*50', '*69']);
+    assert.deepEqual(op.lessonPatch.before.metaclassroomidss, [['*subject'], ['*69', '*62']]);
+    assert.deepEqual(op.lessonPatch.after.metaclassroomidss, [['*subject', '*50'], ['*69', '*62']]);
+});
+
+test('multi-slot classroom replacement in slot 1 patches slot 1 even when room exists in slot 0', () => {
+    const tables = makeTables();
+    tables.classrooms.push(
+        { id: '*50', name: 'S02', short: 'S02' },
+        { id: '*62', name: 'Lab B', short: 'Lab B' },
+        { id: '*69', name: 'Lab A', short: 'Lab A' },
+        { id: '*82', name: 'S05', short: 'S05' },
+    );
+    tables.lessons[0].metaclassroomidss = [['*subject'], ['*69', '*62']];
+    tables.lessons[0].classroomidss = [['*82', '*50'], ['*69', '*62']];
+    tables.cards[0].classroomids = ['*82', '*69'];
+
+    const result = resolveProposal(makeNormalized([
+        makeEntry({
+            original: {
+                slot: { day: 'QUA', start: '19:00', end: '19:45' },
+                professors: ['Docente A'],
+                classrooms: ['S05', 'Lab A'],
+            },
+            changes: [{ type: 'classroom', removed: ['Lab A'], added: ['S02'] }],
+        }),
+    ]), tables);
+
+    assert.equal(result.canExecute, true);
+    const op = result.operations[0];
+    assert.deepEqual(op.cardPatches[0].after.classroomids, ['*82', '*50']);
+    assert.deepEqual(op.lessonPatch.after.metaclassroomidss, [['*subject'], ['*69', '*62', '*50']]);
+});
+
+test('adding a simultaneous classroom creates a new slot in lessons.metaclassroomidss', () => {
+    const tables = makeTables();
+    tables.classrooms.push(
+        { id: '*66', name: 'Lab Metr', short: 'Lab Metr' },
+        { id: '*67', name: 'Lab CNC', short: 'Lab CNC' },
+        { id: '*68', name: 'Lab Solda', short: 'Lab Solda' },
+    );
+    tables.lessons[0].metaclassroomidss = [['*subject'], ['*68']];
+    tables.lessons[0].classroomidss = [['*67', '*66'], ['*68']];
+    tables.cards[0].classroomids = ['*67', '*68'];
+
+    const result = resolveProposal(makeNormalized([
+        makeEntry({
+            original: {
+                slot: { day: 'QUA', start: '19:00', end: '19:45' },
+                professors: ['Docente A'],
+                classrooms: ['Lab CNC', 'Lab Solda'],
+            },
+            changes: [{ type: 'classroom', removed: [], added: ['Lab Metr'] }],
+        }),
+    ]), tables);
+
+    assert.equal(result.canExecute, true);
+    const op = result.operations[0];
+    assert.deepEqual(op.cardPatches[0].after.classroomids, ['*67', '*68', '*66']);
+    assert.deepEqual(op.lessonPatch.after.metaclassroomidss, [['*subject'], ['*68'], ['*66']]);
+});
+
+test('pure classroom removal leaves an empty placeholder in its slot without shifting remaining rooms', () => {
+    const tables = makeTables();
+    tables.classrooms.push(
+        { id: '*62', name: 'Lab B', short: 'Lab B' },
+        { id: '*69', name: 'Lab A', short: 'Lab A' },
+        { id: '*82', name: 'S05', short: 'S05' },
+    );
+    tables.lessons[0].metaclassroomidss = [['*subject'], ['*69', '*62']];
+    tables.lessons[0].classroomidss = [['*82'], ['*69', '*62']];
+    tables.cards[0].classroomids = ['*82', '*69'];
+
+    const result = resolveProposal(makeNormalized([
+        makeEntry({
+            original: {
+                slot: { day: 'QUA', start: '19:00', end: '19:45' },
+                professors: ['Docente A'],
+                classrooms: ['S05', 'Lab A'],
+            },
+            changes: [{ type: 'classroom', removed: ['S05'], added: [] }],
+        }),
+    ]), tables);
+
+    assert.equal(result.canExecute, true);
+    const op = result.operations[0];
+    assert.deepEqual(op.cardPatches[0].after.classroomids, ['', '*69']);
+    assert.deepEqual(op.lessonPatch.after.metaclassroomidss, [['*subject'], ['*69', '*62']]);
+});
+
+test('adding a classroom reuses an empty slot before appending a new slot', () => {
+    const tables = makeTables();
+    tables.classrooms.push(
+        { id: '*66', name: 'Lab Metr', short: 'Lab Metr' },
+        { id: '*67', name: 'Lab CNC', short: 'Lab CNC' },
+        { id: '*68', name: 'Lab Solda', short: 'Lab Solda' },
+    );
+    tables.lessons[0].metaclassroomidss = [['*subject'], ['*68']];
+    tables.lessons[0].classroomidss = [['*67'], ['*68']];
+    tables.cards[0].classroomids = ['*67', ''];
+
+    const result = resolveProposal(makeNormalized([
+        makeEntry({
+            original: {
+                slot: { day: 'QUA', start: '19:00', end: '19:45' },
+                professors: ['Docente A'],
+                classrooms: ['Lab CNC'],
+            },
+            changes: [{ type: 'classroom', removed: [], added: ['Lab Metr'] }],
+        }),
+    ]), tables);
+
+    assert.equal(result.canExecute, true);
+    const op = result.operations[0];
+    assert.deepEqual(op.cardPatches[0].after.classroomids, ['*67', '*66']);
+    assert.deepEqual(op.lessonPatch.after.metaclassroomidss, [['*subject'], ['*68', '*66']]);
+});

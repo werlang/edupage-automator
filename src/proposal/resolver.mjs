@@ -120,18 +120,6 @@ function cloneSlots(value) {
 }
 
 /**
- * Flattens nested room slot arrays into strings.
- *
- * @param {*} value Nested array or value.
- * @returns {string[]} Flattened values.
- */
-function flattenSlots(value) {
-    if (Array.isArray(value)) return value.flatMap(flattenSlots);
-    if (value === undefined || value === null) return [];
-    return [String(value)];
-}
-
-/**
  * Returns whether two string lists share at least one non-empty value.
  *
  * @param {*} left First list.
@@ -590,7 +578,28 @@ function resolveEntityNames(names, rows, matcher, entityType, blockers, entryInd
 }
 
 /**
- * Applies professor/classroom change deltas to resolved original ids.
+ * Resolves entity change deltas (removed/added names → IDs) and records blockers.
+ *
+ * @param {object[]} changes Schema changes array.
+ * @param {'professor'|'classroom'} changeType Change type.
+ * @param {Record<string, unknown>[]} rows Entity rows.
+ * @param {(row: Record<string, unknown>, name: string) => boolean} matcher Row matcher.
+ * @param {'teacher'|'classroom'} entityType Entity type.
+ * @param {object[]} blockers Blocker accumulator.
+ * @param {number} entryIndex Entry index.
+ * @param {string[]} hintIds Hint ids.
+ * @returns {Array<{ removed: { ids: string[], ok: boolean }, added: { ids: string[], ok: boolean } }>} Resolved deltas.
+ */
+function resolveEntityChangeDeltas(changes, changeType, rows, matcher, entityType, blockers, entryIndex, hintIds) {
+    const relevant = toArray(changes).filter(change => change?.type === changeType);
+    return relevant.map(change => ({
+        removed: resolveEntityNames(change.removed || [], rows, matcher, entityType, blockers, entryIndex, hintIds),
+        added: resolveEntityNames(change.added || [], rows, matcher, entityType, blockers, entryIndex, hintIds),
+    }));
+}
+
+/**
+ * Applies professor change deltas to resolved original ids.
  *
  * @param {string[]} originalIds Resolved original ids.
  * @param {object[]} changes Schema changes array.
@@ -605,10 +614,8 @@ function resolveEntityNames(names, rows, matcher, entityType, blockers, entryInd
  */
 function applyEntityChanges(originalIds, changes, changeType, rows, matcher, entityType, blockers, entryIndex, hintIds) {
     let target = [...originalIds];
-    const relevant = toArray(changes).filter(change => change?.type === changeType);
-    for (const change of relevant) {
-        const removed = resolveEntityNames(change.removed || [], rows, matcher, entityType, blockers, entryIndex, hintIds);
-        const added = resolveEntityNames(change.added || [], rows, matcher, entityType, blockers, entryIndex, hintIds);
+    const deltas = resolveEntityChangeDeltas(changes, changeType, rows, matcher, entityType, blockers, entryIndex, hintIds);
+    for (const { removed, added } of deltas) {
         target = target.filter(id => !removed.ids.includes(id) || !removed.ok);
         if (!removed.ok) {
             // Avoid silently dropping an unresolved removal when a blocker was added.
@@ -622,32 +629,95 @@ function applyEntityChanges(originalIds, changes, changeType, rows, matcher, ent
 }
 
 /**
- * Builds the lesson patch before/after objects and detects pool additions.
+ * Applies resolved classroom deltas directly onto a card's positional classroomids,
+ * replacing removed rooms in-place so existing slot assignments keep their indices.
+ *
+ * @param {string[]} originalCardRoomIds Current card classroomids preserving empty slots.
+ * @param {Array<{ removed: { ids: string[], ok: boolean }, added: { ids: string[], ok: boolean } }>} deltas Resolved deltas.
+ * @returns {string[]} Positional target classroomids.
+ */
+function applyClassroomChangesToCard(originalCardRoomIds, deltas) {
+    const target = stringListPreserveEmpty(originalCardRoomIds);
+    for (const { removed, added } of deltas) {
+        if (!removed.ok) {
+            // Avoid silently dropping an unresolved removal when a blocker was added.
+            continue;
+        }
+        const removedSet = new Set(removed.ids);
+        const remaining = new Set(target.filter(id => id && !removedSet.has(id)));
+        const toAdd = added.ids.filter(id => !remaining.has(id));
+
+        for (let i = 0; i < target.length; i += 1) {
+            if (removedSet.has(target[i])) {
+                target[i] = toAdd.length > 0 ? toAdd.shift() : '';
+            }
+        }
+
+        for (const id of toAdd) {
+            const emptyIndex = target.indexOf('');
+            if (emptyIndex !== -1) {
+                target[emptyIndex] = id;
+            } else {
+                target.push(id);
+            }
+        }
+    }
+    return target;
+}
+
+/**
+ * Returns the expanded room pool known to be valid for a specific lesson slot index.
+ *
+ * @param {Record<string, unknown>} lesson Matched lesson row.
+ * @param {string[][]} originalPool Original lesson metaclassroomidss slots.
+ * @param {string[]} originalCardRoomIds Rooms already assigned to the original card.
+ * @param {number} slotIndex Target slot index.
+ * @returns {Set<string>} Allowed room ids for this slot.
+ */
+function getSlotExpandedPool(lesson, originalPool, originalCardRoomIds, slotIndex) {
+    const ids = [];
+    const rawExpanded = lesson.classroomidss;
+    if (Array.isArray(rawExpanded)) {
+        if (Array.isArray(rawExpanded[slotIndex])) {
+            ids.push(...cleanIdList(rawExpanded[slotIndex]));
+        } else if (slotIndex === 0 && rawExpanded.length > 0 && !Array.isArray(rawExpanded[0])) {
+            ids.push(...cleanIdList(rawExpanded));
+        }
+    }
+    if (Array.isArray(originalPool[slotIndex])) {
+        ids.push(...cleanIdList(originalPool[slotIndex]).filter(item => !POOL_TOKENS.has(item)));
+    }
+    if (originalCardRoomIds[slotIndex]) {
+        ids.push(String(originalCardRoomIds[slotIndex]));
+    }
+    return new Set(ids);
+}
+
+/**
+ * Builds the lesson patch before/after objects and ensures each target card room
+ * belongs to its corresponding slot in lessons.metaclassroomidss (adding new slots
+ * when simultaneous rooms exceed the current slot count).
  *
  * @param {Record<string, unknown>} lesson Matched lesson row.
  * @param {string[]} targetTeacherIds Target teacher ids.
- * @param {string[]} targetRoomIds Target card room ids.
+ * @param {string[]} targetRoomIds Target positional card room ids.
  * @param {string[]} [originalCardRoomIds=[]] Rooms already assigned to the original card (implicitly in pool).
  * @returns {{ before: object, after: object }} Lesson patch.
  */
 function buildLessonPatch(lesson, targetTeacherIds, targetRoomIds, originalCardRoomIds = []) {
     const originalPool = cloneSlots(lesson.metaclassroomidss);
-    const expandedPool = [
-        ...flattenSlots(lesson.classroomidss),
-        ...flattenSlots(lesson.metaclassroomidss),
-        ...cleanIdList(originalCardRoomIds),
-    ].map(String);
-    const targetRooms = targetRoomIds.map(String).filter(Boolean);
-    const missingRooms = targetRooms.filter(room => !POOL_TOKENS.has(room) && !expandedPool.includes(room));
+    const targetPool = cloneSlots(originalPool);
+    const targetRooms = stringListPreserveEmpty(targetRoomIds);
 
-    let targetPool = cloneSlots(originalPool);
-    if (missingRooms.length > 0) {
-        if (targetPool.length === 0) {
-            targetPool = [[...new Set(missingRooms)]];
-        } else {
-            for (const room of missingRooms) {
-                if (!targetPool[0].includes(room)) targetPool[0].push(room);
-            }
+    for (let slotIndex = 0; slotIndex < targetRooms.length; slotIndex += 1) {
+        const room = targetRooms[slotIndex].trim();
+        if (!room || POOL_TOKENS.has(room)) continue;
+        while (targetPool.length <= slotIndex) {
+            targetPool.push([]);
+        }
+        const slotExpandedPool = getSlotExpandedPool(lesson, originalPool, originalCardRoomIds, slotIndex);
+        if (!slotExpandedPool.has(room) && !targetPool[slotIndex].includes(room)) {
+            targetPool[slotIndex].push(room);
         }
     }
 
@@ -919,10 +989,9 @@ export function resolveProposal(normalized = {}, tables = {}) {
         const checkProfessor = hasProfessorChange || checkAllFields;
         const checkClassroom = hasClassroomChange || checkAllFields;
         const checkTime = hasTimeChange || checkAllFields;
-        let targetClassroomIds = null;
+        let classroomDeltas = [];
         if (hasClassroomChange) {
-            targetClassroomIds = applyEntityChanges(
-                originalClassrooms.ids,
+            classroomDeltas = resolveEntityChangeDeltas(
                 changes,
                 'classroom',
                 classrooms,
@@ -1047,14 +1116,15 @@ export function resolveProposal(normalized = {}, tables = {}) {
         if (!hasProfessorChange) {
             targetTeacherIds = stringListPreserveEmpty(lesson.teacherids);
         }
-        if (!hasClassroomChange) {
-            targetClassroomIds = stringListPreserveEmpty(card.classroomids);
-        }
+        const originalCardRoomIds = stringListPreserveEmpty(card.classroomids);
+        const targetClassroomIds = hasClassroomChange
+            ? applyClassroomChangesToCard(originalCardRoomIds, classroomDeltas)
+            : originalCardRoomIds;
         const lessonPatch = buildLessonPatch(
             lesson,
             targetTeacherIds,
             targetClassroomIds,
-            stringListPreserveEmpty(card.classroomids),
+            originalCardRoomIds,
         );
         const cardBefore = {
             period: String(card.period ?? ''),
