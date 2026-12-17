@@ -33,6 +33,7 @@ const state = {
   resultConnection: null,
   result: null,
   operations: [],
+  tables: null,
   checkpoint: null,
   finalReceipt: null,
   completionError: null,
@@ -553,11 +554,13 @@ async function connectAndAnalyze(tab) {
     state.targetTitle = tab.title || '';
     const json = await sendEduPage(connection, REQUIRED_FETCH_DESCRIPTOR);
     const tables = tablesFromAccessorResponse(json);
+    state.tables = tables;
     state.normalized = normalizeTrocaAulaProposal(state.proposal);
     state.resolved = resolveProposal(state.normalized, tables);
     state.stage = 'gate1';
   } catch (error) {
     state.connection = null;
+    state.tables = null;
     state.resolved = null;
     state.normalized = null;
     state.error = error?.message || String(error);
@@ -981,28 +984,157 @@ function dataTable(headers, rows) {
   return el('div', { className: 'executor-table-wrap', children: [table] });
 }
 
+const DAY_NAMES = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta'];
+const DIFF_FIELD_LABELS = {
+  'lessons.teacherids': 'Professores (aula)',
+  'lessons.metaclassroomidss': 'Pool de salas (aula)',
+  'cards.period': 'Período (cartão)',
+  'cards.days': 'Dia (cartão)',
+  'cards.classroomids': 'Salas (cartão)',
+};
+
 /**
- * Builds diff rows for operations across lessons and cards.
+ * Indexes EduPage tables by id for human-readable diff rendering.
+ *
+ * @param {object|null} tables Fetched EduPage tables.
+ * @returns {object} Lookup maps.
+ */
+function buildLookupMaps(tables) {
+  const indexById = (rows) => {
+    const map = new Map();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row?.id !== undefined && row?.id !== null) map.set(String(row.id), row);
+    }
+    return map;
+  };
+  const periods = new Map();
+  for (const row of Array.isArray(tables?.periods) ? tables.periods : []) {
+    if (row?.period !== undefined && row?.period !== null) periods.set(String(row.period), row);
+    if (row?.id !== undefined && row?.id !== null) periods.set(String(row.id), row);
+  }
+  return {
+    teachers: indexById(tables?.teachers),
+    classrooms: indexById(tables?.classrooms),
+    subjects: indexById(tables?.subjects),
+    classes: indexById(tables?.classes),
+    groups: indexById(tables?.groups),
+    lessons: indexById(tables?.lessons),
+    periods,
+  };
+}
+
+/**
+ * Formats a human-readable label for an operation's lesson.
+ *
+ * @param {object} operation Resolver operation.
+ * @param {object} maps Lookup maps.
+ * @param {object|null} normalized Normalized proposal.
+ * @returns {string} Lesson label including id.
+ */
+function formatLessonLabel(operation, maps, normalized) {
+  const lessonId = String(operation.lessonId || '—');
+  const entry = normalized?.entries?.[operation.entryIndex];
+  if (entry) {
+    const parts = [entry.subject, entry.class, entry.group].filter(Boolean);
+    if (parts.length) return `${parts.join(' · ')} (${lessonId})`;
+  }
+  const lesson = maps.lessons.get(lessonId);
+  if (lesson) {
+    const subject = maps.subjects.get(String(lesson.subjectid));
+    const classNames = (Array.isArray(lesson.classids) ? lesson.classids : [])
+      .map(id => maps.classes.get(String(id))?.short || maps.classes.get(String(id))?.name)
+      .filter(Boolean);
+    const parts = [subject?.short || subject?.name, classNames.join('/')].filter(Boolean);
+    if (parts.length) return `${parts.join(' · ')} (${lessonId})`;
+  }
+  return lessonId;
+}
+
+/**
+ * Formats a single room/teacher id with its human-readable name when available.
+ *
+ * @param {string} id Raw EduPage id or token.
+ * @param {Map<string, object>} map Lookup map.
+ * @returns {string} Formatted item.
+ */
+function formatNamedId(id, map) {
+  const text = String(id ?? '');
+  if (!text) return '(vazio)';
+  const row = map.get(text);
+  if (!row) return text;
+  const label = row.short || row.name;
+  return label ? `${label} (${text})` : text;
+}
+
+/**
+ * Formats a diff field value into human-readable text while keeping raw IDs visible.
+ *
+ * @param {string} field Field name.
+ * @param {*} value Field value.
+ * @param {object} maps Lookup maps.
+ * @returns {string} Human-readable value.
+ */
+function formatDiffValue(field, value, maps) {
+  if (field === 'days') {
+    const mask = String(value ?? '');
+    if (/^[01]{5}$/.test(mask)) {
+      const names = DAY_NAMES.filter((_, idx) => mask[idx] === '1');
+      if (names.length) return `${names.join(', ')} (${mask})`;
+    }
+    return formatValue(value);
+  }
+  if (field === 'period') {
+    const key = String(value ?? '');
+    const row = maps.periods.get(key);
+    if (row?.starttime && row?.endtime) return `P${key} (${row.starttime}–${row.endtime})`;
+    if (row?.short || row?.name) return `${row.short || row.name} (${key})`;
+    return formatValue(value);
+  }
+  if (field === 'teacherids') {
+    const list = Array.isArray(value) ? value : [];
+    return list.length ? list.map(id => formatNamedId(id, maps.teachers)).join(', ') : '—';
+  }
+  if (field === 'classroomids') {
+    const list = Array.isArray(value) ? value : [];
+    return list.length ? list.map(id => formatNamedId(id, maps.classrooms)).join(', ') : '—';
+  }
+  if (field === 'metaclassroomidss') {
+    const slots = Array.isArray(value) ? value : [];
+    if (!slots.length) return '[]';
+    return slots
+      .map((slot, idx) => {
+        const items = (Array.isArray(slot) ? slot : [slot]).map(id => formatNamedId(id, maps.classrooms));
+        return `Slot ${idx + 1}: [${items.join(', ')}]`;
+      })
+      .join(' | ');
+  }
+  return formatValue(value);
+}
+
+/**
+ * Builds human-readable diff rows for operations across lessons and cards.
  *
  * @param {object[]} operations Resolver operations.
+ * @param {object|null} [tables=null] Fresh EduPage tables for name/time lookups.
+ * @param {object|null} [normalized=null] Normalized proposal entries.
  * @returns {Array<string[]>} Table rows.
  */
-function buildDiffRows(operations) {
+function buildDiffRows(operations, tables = null, normalized = null) {
+  const maps = buildLookupMaps(tables);
   const rows = [];
   for (const operation of operations || []) {
+    const lessonLabel = formatLessonLabel(operation, maps, normalized);
     const lessonBefore = operation.lessonPatch?.before || {};
     const lessonAfter = operation.lessonPatch?.after || {};
     for (const field of ['teacherids', 'metaclassroomidss']) {
-      const before = formatValue(lessonBefore[field]);
-      const after = formatValue(lessonAfter[field]);
-      if (before !== after) {
+      if (formatValue(lessonBefore[field]) !== formatValue(lessonAfter[field])) {
         rows.push([
           `#${operation.entryIndex}`,
-          String(operation.lessonId || '—'),
+          lessonLabel,
           '—',
-          `lessons.${field}`,
-          before,
-          after,
+          DIFF_FIELD_LABELS[`lessons.${field}`] || `lessons.${field}`,
+          formatDiffValue(field, lessonBefore[field], maps),
+          formatDiffValue(field, lessonAfter[field], maps),
         ]);
       }
     }
@@ -1010,16 +1142,14 @@ function buildDiffRows(operations) {
       const beforePatch = patch.before || {};
       const afterPatch = patch.after || {};
       for (const field of ['period', 'days', 'classroomids']) {
-        const before = formatValue(beforePatch[field]);
-        const after = formatValue(afterPatch[field]);
-        if (before !== after) {
+        if (formatValue(beforePatch[field]) !== formatValue(afterPatch[field])) {
           rows.push([
             `#${operation.entryIndex}`,
-            String(operation.lessonId || '—'),
+            lessonLabel,
             String(patch.cardId || '—'),
-            `cards.${field}`,
-            before,
-            after,
+            DIFF_FIELD_LABELS[`cards.${field}`] || `cards.${field}`,
+            formatDiffValue(field, beforePatch[field], maps),
+            formatDiffValue(field, afterPatch[field], maps),
           ]);
         }
       }
@@ -1058,7 +1188,7 @@ function renderGate1() {
     }),
   ]));
 
-  const diffRows = buildDiffRows(resolved.operations);
+  const diffRows = buildDiffRows(resolved.operations, state.tables, state.normalized);
   root.appendChild(card('Diff antes → depois', [
     dataTable(['Entrada', 'Aula', 'Cartão', 'Campo', 'Antes', 'Depois'], diffRows),
   ]));
