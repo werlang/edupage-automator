@@ -516,9 +516,16 @@ function teacherRowMatchesName(row, name) {
 function classroomRowMatchesName(row, name) {
     const expected = normalizeText(name);
     if (!expected) return false;
+    const combinedNameShort = row.name && row.short ? normalizeText(`${row.name} (${row.short})`) : '';
+    const combinedShortName = row.name && row.short ? normalizeText(`${row.short} (${row.name})`) : '';
+    const parenMatch = String(name ?? '').trim().match(/\s+\(([^()]+)\)\s*$/);
+    const parenInner = parenMatch ? normalizeText(parenMatch[1]) : '';
     return normalizeText(row.name) === expected
         || normalizeText(row.short) === expected
         || normalizeText(row.abbreviation) === expected
+        || (combinedNameShort !== '' && combinedNameShort === expected)
+        || (combinedShortName !== '' && combinedShortName === expected)
+        || (parenInner !== '' && (normalizeText(row.short) === parenInner || normalizeText(row.name) === parenInner))
         || normalizeText(row.id) === expected
         || normalizeText(row.edupageid) === expected;
 }
