@@ -6,6 +6,7 @@
 
 const BRIDGE_DAYS = ['SEG', 'TER', 'QUA', 'QUI', 'SEX'];
 const REVIEW_FLOWS = new Set(['professor', 'coordinator_bypass', 'coordinator_approver']);
+const COORDINATOR_REVIEW_FLOWS = new Set(['coordinator_bypass', 'coordinator_approver']);
 
 const DATE_OVERRIDE_FIELDS = [
     'date',
@@ -519,6 +520,39 @@ export function normalizeTrocaAulaProposal(apiProposal = {}) {
     const cards = Array.isArray(apiProposal?.modifiedCards) ? apiProposal.modifiedCards : [];
     const entries = [];
 
+    const reviewFlowValue = apiProposal?.reviewFlow;
+    let reviewFlow = REVIEW_FLOWS.has(reviewFlowValue) ? reviewFlowValue : null;
+    if (!reviewFlow) {
+        if (apiProposal?.reviewBypass?.skipped === true) {
+            reviewFlow = 'coordinator_bypass';
+        } else if (Array.isArray(apiProposal?.professors)
+            && apiProposal.professors.some(professor => professor?.reviewerType === 'coordinator')) {
+            reviewFlow = 'coordinator_approver';
+        } else if (apiProposal?.reviewBypass?.skipped === false) {
+            reviewFlow = 'professor';
+        }
+    }
+    const isCoordinatorApproved = COORDINATOR_REVIEW_FLOWS.has(reviewFlow);
+
+    const cardById = new Map();
+    for (const item of cards) {
+        if (item && item.id !== undefined && item.id !== null) {
+            cardById.set(String(item.id), item);
+        }
+    }
+    const findSplitRootCard = (item) => {
+        let current = item;
+        const visited = new Set();
+        while (current?.parentCardId && !visited.has(String(current.parentCardId))) {
+            const parentKey = String(current.parentCardId);
+            visited.add(parentKey);
+            const parent = cardById.get(parentKey);
+            if (!parent) break;
+            current = parent;
+        }
+        return current;
+    };
+
     if (cards.length === 0) {
         addBlocker(
             blockers,
@@ -580,12 +614,14 @@ export function normalizeTrocaAulaProposal(apiProposal = {}) {
         }
 
         if (card.removed === true) {
-            addBlocker(
-                blockers,
-                'UNSUPPORTED_CHANGE_IN_V1',
-                'Remoção de aula/cartão não é suportada na v1. Aplique manualmente no TT.',
-                index,
-            );
+            if (!isCoordinatorApproved) {
+                addBlocker(
+                    blockers,
+                    'UNSUPPORTED_CHANGE_IN_V1',
+                    'Remoção de aula/cartão exige aprovação da coordenação e preservação da carga total. Aplique manualmente no TT.',
+                    index,
+                );
+            }
             entries.push({
                 ...baseEntry,
                 kind: 'removed',
@@ -596,12 +632,30 @@ export function normalizeTrocaAulaProposal(apiProposal = {}) {
 
         if (isSplit) {
             const isChild = Boolean(parentId) || (card.isNew === true && !hasChildren);
-            addBlocker(
-                blockers,
-                'UNSUPPORTED_CHANGE_IN_V1',
-                'Split de duração ou de grupo não é suportado na v1. Aplique manualmente no TT.',
-                index,
+            const rootCard = findSplitRootCard(card);
+            const rootOriginalGroup = normalizeGroupValue(
+                rootCard?.originalState?.group ?? rootCard?.group ?? originalGroup,
             );
+            const currentGroup = normalizeGroupValue(card.group);
+            const isGroupedSplit = (rootCard?.originalState && normalizeGroupValue(rootCard.group) !== rootOriginalGroup)
+                || currentGroup !== rootOriginalGroup;
+
+            if (isGroupedSplit) {
+                addBlocker(
+                    blockers,
+                    'UNSUPPORTED_CHANGE_IN_V1',
+                    'Split de grupo (Grupo 1/Grupo 2) não é suportado automaticamente. Aplique manualmente no TT.',
+                    index,
+                );
+            } else if (!isCoordinatorApproved) {
+                addBlocker(
+                    blockers,
+                    'UNSUPPORTED_CHANGE_IN_V1',
+                    'Quebra/junção de blocos didáticos exige aprovação da coordenação (coordinator_approver ou coordinator_bypass). Aplique manualmente no TT.',
+                    index,
+                );
+            }
+
             if (isChild) {
                 const targetSlot = makeSlot(card.dayOfWeek, card.starttime, card.endtime);
                 if (targetSlot.day === null) {
@@ -616,13 +670,18 @@ export function normalizeTrocaAulaProposal(apiProposal = {}) {
                     ...baseEntry,
                     kind: 'split-child',
                     original: null,
+                    target: {
+                        slot: targetSlot,
+                        professors: entityLabels(card.professor ?? card.professors),
+                        classrooms: entityLabels(card.classroom ?? card.classrooms),
+                    },
                     changes: [{ type: 'time-add', to: targetSlot }],
                 });
             } else {
                 entries.push({
                     ...baseEntry,
                     kind: 'split-root',
-                    changes: buildChanges(card, originalState, blockers, index, { addUnsupportedBlockers: false }),
+                    changes: buildChanges(card, originalState, blockers, index, { addUnsupportedBlockers: !isGroupedSplit }),
                 });
             }
             return;
@@ -651,19 +710,6 @@ export function normalizeTrocaAulaProposal(apiProposal = {}) {
             changes,
         });
     });
-
-    const reviewFlowValue = apiProposal?.reviewFlow;
-    let reviewFlow = REVIEW_FLOWS.has(reviewFlowValue) ? reviewFlowValue : null;
-    if (!reviewFlow) {
-        if (apiProposal?.reviewBypass?.skipped === true) {
-            reviewFlow = 'coordinator_bypass';
-        } else if (Array.isArray(apiProposal?.professors)
-            && apiProposal.professors.some(professor => professor?.reviewerType === 'coordinator')) {
-            reviewFlow = 'coordinator_approver';
-        } else if (apiProposal?.reviewBypass?.skipped === false) {
-            reviewFlow = 'professor';
-        }
-    }
 
     const professors = Array.isArray(apiProposal?.professors) ? apiProposal.professors : [];
     const coordinatorApprover = professors.find(professor => professor?.reviewerType === 'coordinator');

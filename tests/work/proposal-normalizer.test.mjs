@@ -347,3 +347,66 @@ test('uses publicId and infers coordinator_bypass solicitante/reviewFlow metadat
     assert.equal(result.solicitante, 'coordenacao@example.test');
     assert.equal(result.canNormalize, true);
 });
+
+test('allows coordinator-approved duration split without blockers and preserves split-child target', () => {
+    const root = makeCard({
+        id: 'split-root',
+        dayOfWeek: 2,
+        starttime: '19:00',
+        endtime: '20:30',
+        originalState: {
+            dayOfWeek: 2,
+            starttime: '19:00',
+            endtime: '22:00',
+            group: null,
+        },
+    });
+    const child = makeCard({
+        id: 'split-child',
+        parentCardId: 'split-root',
+        isNew: true,
+        originalState: undefined,
+        dayOfWeek: 3,
+        starttime: '19:00',
+        endtime: '20:30',
+        professor: [{ id: 'p1', name: 'Docente A' }],
+        classroom: [{ id: 'r1', name: 'Sala 1' }],
+    });
+    delete child.originalState;
+
+    const result = normalizeTrocaAulaProposal(makeApiProposal([root, child], {
+        reviewFlow: 'coordinator_bypass',
+    }));
+
+    assert.equal(result.canNormalize, true);
+    assert.deepEqual(result.blockers, []);
+    assert.deepEqual(result.entries.map(e => e.kind), ['split-root', 'split-child']);
+    assert.deepEqual(result.entries[1].target, {
+        slot: { day: 'QUI', start: '19:00', end: '20:30' },
+        professors: ['Docente A'],
+        classrooms: ['Sala 1'],
+    });
+});
+
+test('still refuses coordinator-approved grouped split (Grupo 1 / Grupo 2)', () => {
+    const root = makeCard({
+        id: 'group-root',
+        group: 'Grupo 1',
+        originalState: { group: null, dayOfWeek: 2, starttime: '19:00', endtime: '19:45' },
+    });
+    const sibling = makeCard({
+        id: 'group-sibling',
+        parentCardId: 'group-root',
+        isNew: true,
+        group: 'Grupo 2',
+        originalState: undefined,
+    });
+    delete sibling.originalState;
+
+    const result = normalizeTrocaAulaProposal(makeApiProposal([root, sibling], {
+        reviewFlow: 'coordinator_approver',
+    }));
+
+    assert.equal(result.canNormalize, false);
+    assert.ok(result.blockers.some(blocker => blocker.code === 'UNSUPPORTED_CHANGE_IN_V1'));
+});
