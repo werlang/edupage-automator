@@ -897,8 +897,9 @@ export function resolveProposal(normalized = {}, tables = {}) {
             toArray(entry.hints?.classroomIds),
         );
 
+        const hasProfessorChange = changes.some(change => change?.type === 'professor');
         let targetTeacherIds = originalTeachers.ids;
-        if (changes.some(change => change?.type === 'professor')) {
+        if (hasProfessorChange) {
             targetTeacherIds = applyEntityChanges(
                 originalTeachers.ids,
                 changes,
@@ -913,6 +914,11 @@ export function resolveProposal(normalized = {}, tables = {}) {
         }
 
         const hasClassroomChange = changes.some(change => change?.type === 'classroom');
+        const hasTimeChange = Boolean(timeChange);
+        const checkAllFields = !hasProfessorChange && !hasClassroomChange && !hasTimeChange;
+        const checkProfessor = hasProfessorChange || checkAllFields;
+        const checkClassroom = hasClassroomChange || checkAllFields;
+        const checkTime = hasTimeChange || checkAllFields;
         let targetClassroomIds = null;
         if (hasClassroomChange) {
             targetClassroomIds = applyEntityChanges(
@@ -958,30 +964,40 @@ export function resolveProposal(normalized = {}, tables = {}) {
             }
         }
 
-        if (slotPairs.length === 0) {
-            if (cardsForGroup.length > 0) {
-                addBlocker(blockers, {
-                    code: 'STALE_ORIGINAL_STATE',
-                    entityType: 'card',
-                    entryIndex,
-                    message: 'Estado atual do cartão no EduPage diverge do originalState (cartão ausente no slot original). Aplique manualmente no TT.',
-                });
-            } else {
+        let candidatePairs = slotPairs;
+        if (candidatePairs.length === 0) {
+            if (cardsForGroup.length === 0) {
                 addBlocker(blockers, {
                     code: 'MISSING_ENTITY',
                     entityType: 'card',
                     entryIndex,
                     message: 'Cartão original da aula não encontrado no EduPage. Aplique manualmente no TT.',
                 });
+                return;
             }
-            return;
+            if (checkTime) {
+                addBlocker(blockers, {
+                    code: 'STALE_ORIGINAL_STATE',
+                    entityType: 'card',
+                    entryIndex,
+                    message: 'Estado atual do cartão no EduPage diverge do originalState (cartão ausente no slot original). Aplique manualmente no TT.',
+                });
+                return;
+            }
+            candidatePairs = [];
+            for (const lesson of lessonsForGroup) {
+                for (const card of cardsForGroup) {
+                    if (String(card.lessonid) !== String(lesson.id)) continue;
+                    candidatePairs.push({ lesson, card });
+                }
+            }
         }
 
         const originalClassroomSet = cleanIdList(originalClassrooms.ids);
-        const validPairs = slotPairs.filter(({ lesson, card }) => {
-            if (!sameIdSet(lesson.teacherids, originalTeachers.ids)) return false;
-            if (!sameIdSet(cleanIdList(card.classroomids), originalClassroomSet)) return false;
-            if (lesson.durationperiods !== undefined && lesson.durationperiods !== null
+        let validPairs = candidatePairs.filter(({ lesson, card }) => {
+            if (checkProfessor && !sameIdSet(lesson.teacherids, originalTeachers.ids)) return false;
+            if (checkClassroom && !sameIdSet(cleanIdList(card.classroomids), originalClassroomSet)) return false;
+            if (checkTime && lesson.durationperiods !== undefined && lesson.durationperiods !== null
                 && Number(lesson.durationperiods) !== originalSlotInfo.durationperiods) {
                 return false;
             }
@@ -989,13 +1005,33 @@ export function resolveProposal(normalized = {}, tables = {}) {
         });
 
         if (validPairs.length === 0) {
+            const checkedLabels = [];
+            if (checkProfessor) checkedLabels.push('professores');
+            if (checkClassroom) checkedLabels.push('salas');
+            if (checkTime) checkedLabels.push('duração');
             addBlocker(blockers, {
                 code: 'STALE_ORIGINAL_STATE',
                 entityType: 'lesson',
                 entryIndex,
-                message: 'Estado atual da aula/cartão no EduPage diverge do originalState (professores, salas ou duração). Aplique manualmente no TT.',
+                message: `Estado atual da aula/cartão no EduPage diverge do originalState (${checkedLabels.join(', ')}). Aplique manualmente no TT.`,
             });
             return;
+        }
+        if (validPairs.length > 1) {
+            if (!checkProfessor) {
+                const narrowed = validPairs.filter(({ lesson }) => sameIdSet(lesson.teacherids, originalTeachers.ids));
+                if (narrowed.length > 0) validPairs = narrowed;
+            }
+            if (validPairs.length > 1 && !checkClassroom) {
+                const narrowed = validPairs.filter(({ card }) => sameIdSet(cleanIdList(card.classroomids), originalClassroomSet));
+                if (narrowed.length > 0) validPairs = narrowed;
+            }
+            if (validPairs.length > 1 && !checkTime) {
+                const narrowed = validPairs.filter(({ lesson }) => lesson.durationperiods === undefined
+                    || lesson.durationperiods === null
+                    || Number(lesson.durationperiods) === originalSlotInfo.durationperiods);
+                if (narrowed.length > 0) validPairs = narrowed;
+            }
         }
         if (validPairs.length > 1) {
             addBlocker(blockers, {
@@ -1008,6 +1044,9 @@ export function resolveProposal(normalized = {}, tables = {}) {
         }
 
         const { lesson, card } = validPairs[0];
+        if (!hasProfessorChange) {
+            targetTeacherIds = stringListPreserveEmpty(lesson.teacherids);
+        }
         if (!hasClassroomChange) {
             targetClassroomIds = stringListPreserveEmpty(card.classroomids);
         }
@@ -1023,8 +1062,8 @@ export function resolveProposal(normalized = {}, tables = {}) {
             classroomids: stringListPreserveEmpty(card.classroomids),
         };
         const cardAfter = {
-            period: String(targetSlotInfo.period),
-            days: String(targetSlotInfo.days),
+            period: hasTimeChange ? String(targetSlotInfo.period) : String(card.period ?? ''),
+            days: hasTimeChange ? String(targetSlotInfo.days) : String(card.days ?? ''),
             classroomids: stringListPreserveEmpty(targetClassroomIds),
         };
         const notes = [];

@@ -435,3 +435,54 @@ test('propagates normalizer blockers and resolves normalized TrocaAula payload e
     assert.deepEqual(result.operations[0].cardPatches[0].after.classroomids, ['*r2']);
     assert.ok(result.operations[0].lessonPatch.after.metaclassroomidss.flat().includes('*r2'));
 });
+
+test('allows professor change in series when untouched classroom and slot already changed', () => {
+    const tables = makeTables();
+    tables.cards[0].classroomids = ['*r2'];
+    tables.cards[0].days = '00010';
+    tables.cards[0].period = '14';
+
+    const entry = makeEntry({
+        changes: [{ type: 'professor', removed: ['Docente A'], added: ['Docente B'] }],
+    });
+    const result = resolveProposal(makeNormalized([entry]), tables);
+
+    assert.equal(result.canExecute, true);
+    assert.equal(result.blockers.length, 0);
+    assert.deepEqual(result.operations[0].lessonPatch.after.teacherids, ['*t2']);
+    assert.deepEqual(result.operations[0].cardPatches[0].after.classroomids, ['*r2']);
+    assert.equal(result.operations[0].cardPatches[0].after.days, '00010');
+    assert.equal(result.operations[0].cardPatches[0].after.period, '14');
+});
+
+test('allows classroom change in series when untouched professor already changed without reverting it', () => {
+    const tables = makeTables();
+    tables.lessons[0].teacherids = ['*t2'];
+
+    const entry = makeEntry({
+        changes: [{ type: 'classroom', removed: ['Lab 1'], added: ['Sala 204'] }],
+    });
+    const result = resolveProposal(makeNormalized([entry]), tables);
+
+    assert.equal(result.canExecute, true);
+    assert.equal(result.blockers.length, 0);
+    assert.deepEqual(result.operations[0].lessonPatch.after.teacherids, ['*t2']);
+    assert.deepEqual(result.operations[0].cardPatches[0].after.classroomids, ['*r2']);
+});
+
+test('blocks time change with STALE_ORIGINAL_STATE when card moved from X to Z', () => {
+    const tables = makeTables();
+    tables.cards[0].days = '00001';
+
+    const entry = makeEntry({
+        changes: [{
+            type: 'time',
+            from: { day: 'QUA', start: '19:00', end: '19:45' },
+            to: { day: 'QUI', start: '19:00', end: '19:45' },
+        }],
+    });
+    const result = resolveProposal(makeNormalized([entry]), tables);
+
+    assert.equal(result.canExecute, false);
+    assert.ok(result.blockers.some(blocker => blocker.code === 'STALE_ORIGINAL_STATE'));
+});
