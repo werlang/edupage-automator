@@ -988,6 +988,8 @@ const DAY_NAMES = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta'];
 const DIFF_FIELD_LABELS = {
   'lessons.teacherids': 'Professores (aula)',
   'lessons.metaclassroomidss': 'Pool de salas (aula)',
+  'lessons.durationperiods': 'Duração do bloco (aula)',
+  'lessons.count': 'Qtd. de cartões (aula)',
   'cards.period': 'Período (cartão)',
   'cards.days': 'Dia (cartão)',
   'cards.classroomids': 'Salas (cartão)',
@@ -1098,6 +1100,9 @@ function formatDiffValue(field, value, maps) {
     const list = Array.isArray(value) ? value : [];
     return list.length ? list.map(id => formatNamedId(id, maps.classrooms)).join(', ') : '—';
   }
+  if (field === 'durationperiods') {
+    return value === undefined || value === null ? '—' : `${value}p`;
+  }
   if (field === 'metaclassroomidss') {
     const slots = Array.isArray(value) ? value : [];
     if (!slots.length) return '[]';
@@ -1124,9 +1129,52 @@ function buildDiffRows(operations, tables = null, normalized = null) {
   const rows = [];
   for (const operation of operations || []) {
     const lessonLabel = formatLessonLabel(operation, maps, normalized);
+    if (operation.kind === 'add-lesson' && operation.addLesson) {
+      const place = operation.placeCard || {};
+      const summary = [
+        `${operation.addLesson.durationperiods}p`,
+        formatDiffValue('days', place.days, maps),
+        formatDiffValue('period', place.period, maps),
+        place.classroomids?.length ? formatDiffValue('classroomids', place.classroomids, maps) : null,
+      ].filter(Boolean).join(' · ');
+      rows.push([
+        `#${operation.entryIndex}`,
+        lessonLabel,
+        '(novo)',
+        'Novo bloco (add aula)',
+        '—',
+        summary,
+      ]);
+      continue;
+    }
+    if (operation.kind === 'remove-lesson') {
+      const before = operation.lessonPatch?.before || {};
+      rows.push([
+        `#${operation.entryIndex}`,
+        lessonLabel,
+        (operation.cardIds || []).join(', ') || '—',
+        'Remover aula (junção)',
+        `${before.durationperiods ?? '?'}p (${before.count ?? 1} cartão)`,
+        '(removida)',
+      ]);
+      continue;
+    }
+    if (operation.kind === 'detach-card') {
+      const before = operation.lessonPatch?.before || {};
+      const after = operation.lessonPatch?.after || {};
+      rows.push([
+        `#${operation.entryIndex}`,
+        lessonLabel,
+        (operation.unplaceCardIds || operation.cardIds || []).join(', ') || '—',
+        'Destacar cartão (aula)',
+        `count ${before.count ?? '?'}`,
+        `count ${after.count ?? '?'}`,
+      ]);
+      continue;
+    }
     const lessonBefore = operation.lessonPatch?.before || {};
     const lessonAfter = operation.lessonPatch?.after || {};
-    for (const field of ['teacherids', 'metaclassroomidss']) {
+    for (const field of ['teacherids', 'metaclassroomidss', 'durationperiods', 'count']) {
       if (formatValue(lessonBefore[field]) !== formatValue(lessonAfter[field])) {
         rows.push([
           `#${operation.entryIndex}`,
