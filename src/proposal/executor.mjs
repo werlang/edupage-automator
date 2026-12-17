@@ -211,6 +211,10 @@ function normalizeFieldValue(field, value) {
         if (value === undefined || value === null) return '';
         return String(value);
     }
+    if (field === 'durationperiods' || field === 'count') {
+        if (value === undefined || value === null || value === '') return null;
+        return Number(value);
+    }
     return value;
 }
 
@@ -359,9 +363,11 @@ function validatePlannedWrites(operations, lessonUpdates, cardUpdates, freshLess
     const errors = [];
 
     for (const operation of operations) {
-        const lessonId = operation?.lessonId;
-        if (lessonId === undefined || lessonId === null || !freshLessons[String(lessonId)]) {
-            errors.push(`lesson id inexistente no fetch fresco: ${lessonId}`);
+        if (operation?.kind !== 'add-lesson') {
+            const lessonId = operation?.lessonId;
+            if (lessonId === undefined || lessonId === null || !freshLessons[String(lessonId)]) {
+                errors.push(`lesson id inexistente no fetch fresco: ${lessonId}`);
+            }
         }
         if (operation?.lessonPatch?.after && Object.hasOwn(operation.lessonPatch.after, 'periodsperweek')) {
             errors.push(`periodsperweek nunca pode ser enviado (lesson ${operation?.lessonId ?? ''})`);
@@ -374,7 +380,8 @@ function validatePlannedWrites(operations, lessonUpdates, cardUpdates, freshLess
                 errors.push(`periodsperweek nunca pode ser enviado (card ${patch?.cardId ?? ''})`);
             }
             const afterDays = patch?.after?.days;
-            if (afterDays !== undefined && !DAY_BITMASK_PATTERN.test(String(afterDays))) {
+            const allowEmptyUnplace = operation?.kind === 'detach-card' && String(afterDays) === '';
+            if (afterDays !== undefined && !allowEmptyUnplace && !DAY_BITMASK_PATTERN.test(String(afterDays))) {
                 errors.push(`days inválido no cartão ${patch?.cardId ?? ''}: ${afterDays}`);
             }
         }
@@ -427,6 +434,33 @@ function validatePlannedWrites(operations, lessonUpdates, cardUpdates, freshLess
         }
         for (const patch of toArray(operation?.cardPatches)) {
             for (const roomId of cleanIdList(patch?.after?.classroomids)) {
+                if (!existingIds.classrooms.has(roomId)) {
+                    errors.push(`classroomid inexistente no fetch fresco: ${roomId}`);
+                }
+            }
+        }
+        if (operation?.kind === 'add-lesson' && operation?.addLesson) {
+            if (Object.hasOwn(operation.addLesson, 'periodsperweek')) {
+                errors.push('periodsperweek nunca pode ser enviado em add-lesson');
+            }
+            for (const teacherId of cleanIdList(operation.addLesson.teacherids)) {
+                if (!existingIds.teachers.has(teacherId)) {
+                    errors.push(`teacherid inexistente no fetch fresco: ${teacherId}`);
+                }
+            }
+            for (const slot of toArray(operation.addLesson.metaclassroomidss)) {
+                for (const roomId of toArray(slot).map(String).filter(Boolean)) {
+                    if (POOL_TOKENS.has(roomId)) continue;
+                    if (!existingIds.classrooms.has(roomId)) {
+                        errors.push(`classroomid inexistente no fetch fresco: ${roomId}`);
+                    }
+                }
+            }
+            const placeCard = operation.placeCard || {};
+            if (placeCard.days !== undefined && !DAY_BITMASK_PATTERN.test(String(placeCard.days))) {
+                errors.push(`days inválido em add-lesson: ${placeCard.days}`);
+            }
+            for (const roomId of cleanIdList(placeCard.classroomids)) {
                 if (!existingIds.classrooms.has(roomId)) {
                     errors.push(`classroomid inexistente no fetch fresco: ${roomId}`);
                 }
@@ -684,15 +718,55 @@ export async function executeProposalOperations({
         }
     }
 
-    // Build planned update rows and changed-field summaries.
+    // Build planned write rows and changed-field summaries.
+    const unplaceCardUpdates = [];
     const lessonUpdates = [];
     const cardUpdates = [];
+    const removeLessonIds = [];
+    const addLessonOps = [];
     const changedFieldsByOperation = [];
+
     for (const operation of safeOperations) {
+        if (operation?.kind === 'remove-lesson') {
+            if (operation.lessonId !== undefined && operation.lessonId !== null) {
+                removeLessonIds.push(String(operation.lessonId));
+            }
+            changedFieldsByOperation.push(['remove-lesson']);
+            continue;
+        }
+        if (operation?.kind === 'add-lesson' && operation?.addLesson) {
+            addLessonOps.push(operation);
+            changedFieldsByOperation.push(['add-lesson', 'period', 'days', 'classroomids']);
+            continue;
+        }
+        if (operation?.kind === 'detach-card') {
+            for (const cardId of toArray(operation.unplaceCardIds || operation.cardIds)) {
+                unplaceCardUpdates.push({
+                    id: String(cardId),
+                    period: '',
+                    days: '',
+                    weeks: '',
+                });
+            }
+            const lessonChanged = getChangedFields(
+                operation?.lessonPatch?.before,
+                operation?.lessonPatch?.after,
+                ['count'],
+            );
+            if (lessonChanged.length > 0) {
+                lessonUpdates.push({
+                    id: operation.lessonId,
+                    count: operation.lessonPatch.after.count,
+                });
+            }
+            changedFieldsByOperation.push(['unplace-card', ...lessonChanged]);
+            continue;
+        }
+
         const lessonChanged = getChangedFields(
             operation?.lessonPatch?.before,
             operation?.lessonPatch?.after,
-            ['teacherids', 'metaclassroomidss'],
+            ['teacherids', 'metaclassroomidss', 'durationperiods', 'count'],
         );
         const lessonRowChanged = {};
         for (const field of lessonChanged) {
@@ -789,9 +863,29 @@ export async function executeProposalOperations({
         cards: touchedCardIds.map(id => cloneValue(freshCards[id])).filter(Boolean),
     };
 
-    // 4. Chunked writes: lessons batch first, then cards batch; stop on first error.
+    // 4. Chunked writes in EduPage-safe order:
+    //    (a) unplace cards being detached from multi-card lessons
+    //    (b) update existing lessons (teacherids, metaclassroomidss, durationperiods, count)
+    //    (c) update existing cards (period, days, classroomids)
+    //    (d) remove whole lessons
+    //    (e) add new lessons, re-fetch their auto-created cards, and place them
     let successfulChunks = 0;
     const onChunkSuccess = () => { successfulChunks += 1; };
+
+    if (unplaceCardUpdates.length > 0) {
+        const unplaceWrite = await writeChunks(send, 'cards', unplaceCardUpdates, parsedChunkSize, log, onChunkSuccess);
+        if (!unplaceWrite.ok) {
+            return {
+                ok: false,
+                stage: 'write',
+                errorCode: unplaceWrite.errorCode,
+                errorSummary: unplaceWrite.errorSummary,
+                partialWriteOccurred: successfulChunks > 0,
+                backup,
+                log,
+            };
+        }
+    }
 
     const lessonsWrite = await writeChunks(send, 'lessons', lessonUpdates, parsedChunkSize, log, onChunkSuccess);
     if (!lessonsWrite.ok) {
@@ -817,6 +911,146 @@ export async function executeProposalOperations({
             backup,
             log,
         };
+    }
+
+    if (removeLessonIds.length > 0) {
+        const uniqueRemoveIds = [...new Set(removeLessonIds)];
+        const removeDesc = {
+            op: 'remove',
+            data: { table: 'lessons', ids: uniqueRemoveIds },
+        };
+        try {
+            const res = await callSend(send, removeDesc);
+            if (res?.e) {
+                const errorCode = extractErrorCode(String(res.e)) || 'WRITE_ERROR';
+                log.push({ stage: 'write', table: 'lessons', op: 'remove', count: uniqueRemoveIds.length, ok: false, errorCode });
+                return {
+                    ok: false,
+                    stage: 'write',
+                    errorCode,
+                    errorSummary: String(res.e),
+                    partialWriteOccurred: successfulChunks > 0,
+                    backup,
+                    log,
+                };
+            }
+            onChunkSuccess();
+            log.push({ stage: 'write', table: 'lessons', op: 'remove', count: uniqueRemoveIds.length, ok: true });
+        } catch (error) {
+            const errorCode = extractErrorCode(error?.message) || 'WRITE_ERROR';
+            log.push({ stage: 'write', table: 'lessons', op: 'remove', count: uniqueRemoveIds.length, ok: false, errorCode });
+            return {
+                ok: false,
+                stage: 'write',
+                errorCode,
+                errorSummary: error?.message || String(error),
+                partialWriteOccurred: successfulChunks > 0,
+                backup,
+                log,
+            };
+        }
+    }
+
+    const createdLessons = [];
+    if (addLessonOps.length > 0) {
+        const addRows = addLessonOps.map(op => cloneValue(op.addLesson));
+        const addDesc = {
+            op: 'add',
+            data: { table: 'lessons', rows: addRows },
+        };
+        let addRes;
+        try {
+            addRes = await callSend(send, addDesc);
+        } catch (error) {
+            const errorCode = extractErrorCode(error?.message) || 'WRITE_ERROR';
+            log.push({ stage: 'write', table: 'lessons', op: 'add', count: addRows.length, ok: false, errorCode });
+            return {
+                ok: false,
+                stage: 'write',
+                errorCode,
+                errorSummary: error?.message || String(error),
+                partialWriteOccurred: successfulChunks > 0,
+                backup,
+                log,
+            };
+        }
+        const createdIds = Array.isArray(addRes?.r?.data) ? addRes.r.data.map(String) : [];
+        if (addRes?.e || createdIds.length !== addLessonOps.length) {
+            const errorCode = addRes?.e ? (extractErrorCode(String(addRes.e)) || 'WRITE_ERROR') : 'ADD_LESSON_ID_MISMATCH';
+            const errorSummary = addRes?.e ? String(addRes.e) : `Esperados ${addLessonOps.length} IDs em add lessons, recebidos ${createdIds.length}.`;
+            log.push({ stage: 'write', table: 'lessons', op: 'add', count: addRows.length, ok: false, errorCode });
+            return {
+                ok: false,
+                stage: 'write',
+                errorCode,
+                errorSummary,
+                partialWriteOccurred: successfulChunks > 0,
+                backup,
+                log,
+            };
+        }
+        onChunkSuccess();
+        log.push({ stage: 'write', table: 'lessons', op: 'add', count: addRows.length, ok: true });
+
+        // Fetch fresh cards to find auto-created unplaced cards for each new lesson.
+        let postAddCardsJson;
+        try {
+            postAddCardsJson = await callSend(send, {
+                op: 'fetch',
+                needed_part: { cards: CARD_FIELDS },
+            });
+        } catch (error) {
+            return {
+                ok: false,
+                stage: 'write',
+                errorCode: extractErrorCode(error?.message) || 'POST_ADD_FETCH_FAILED',
+                errorSummary: error?.message || String(error),
+                partialWriteOccurred: true,
+                backup,
+                log,
+            };
+        }
+        const postAddCards = toArray(extractTables(postAddCardsJson).cards);
+        const placeCardUpdates = [];
+        for (let i = 0; i < addLessonOps.length; i += 1) {
+            const op = addLessonOps[i];
+            const newLessonId = createdIds[i];
+            const autoCard = postAddCards.find(card => String(card.lessonid) === newLessonId);
+            if (!autoCard) {
+                return {
+                    ok: false,
+                    stage: 'write',
+                    errorCode: 'AUTO_CARD_NOT_FOUND',
+                    errorSummary: `Cartão automático da nova aula ${newLessonId} não encontrado após add lessons.`,
+                    partialWriteOccurred: true,
+                    backup,
+                    log,
+                };
+            }
+            const newCardId = String(autoCard.id);
+            createdLessons.push({ op, newLessonId, newCardId });
+            const place = op.placeCard || {};
+            placeCardUpdates.push({
+                id: newCardId,
+                period: String(place.period ?? ''),
+                days: String(place.days ?? ''),
+                weeks: String(place.weeks ?? '1'),
+                classroomids: cleanIdList(place.classroomids),
+            });
+        }
+
+        const placeWrite = await writeChunks(send, 'cards', placeCardUpdates, parsedChunkSize, log, onChunkSuccess);
+        if (!placeWrite.ok) {
+            return {
+                ok: false,
+                stage: 'write',
+                errorCode: placeWrite.errorCode,
+                errorSummary: placeWrite.errorSummary,
+                partialWriteOccurred: true,
+                backup,
+                log,
+            };
+        }
     }
 
     // 5. Fresh re-read and field-by-field verification.
@@ -883,12 +1117,44 @@ export async function executeProposalOperations({
     };
 
     safeOperations.forEach((operation, operationIndex) => {
+        if (operation?.kind === 'remove-lesson') {
+            const lessonId = operation?.lessonId === undefined || operation?.lessonId === null ? null : String(operation.lessonId);
+            if (lessonId !== null) {
+                verification.checkedFieldsCount += 1;
+                const ok = !verifiedLessons[lessonId];
+                const check = {
+                    table: 'lessons',
+                    id: lessonId,
+                    field: 'removed',
+                    expected: true,
+                    actual: ok,
+                    ok,
+                };
+                verification.checks.push(check);
+                if (!ok) {
+                    verification.allVerified = false;
+                    verification.mismatches.push(check);
+                }
+            }
+            return;
+        }
+        if (operation?.kind === 'add-lesson') {
+            return;
+        }
+        if (operation?.kind === 'detach-card') {
+            const lessonId = operation?.lessonId === undefined || operation?.lessonId === null ? null : String(operation.lessonId);
+            if (lessonId !== null && operation?.lessonPatch?.after && Object.hasOwn(operation.lessonPatch.after, 'count')) {
+                const verifiedLesson = verifiedLessons[lessonId];
+                recordCheck('lessons', lessonId, 'count', operation.lessonPatch.after.count, verifiedLesson?.count, Boolean(verifiedLesson));
+            }
+            return;
+        }
         const lessonId = operation?.lessonId === undefined || operation?.lessonId === null ? null : String(operation.lessonId);
         const afterLesson = operation?.lessonPatch?.after || {};
         const changedLessonFields = getChangedFields(
             operation?.lessonPatch?.before,
             afterLesson,
-            ['teacherids', 'metaclassroomidss'],
+            ['teacherids', 'metaclassroomidss', 'durationperiods', 'count'],
         );
         if (lessonId !== null) {
             const verifiedLesson = verifiedLessons[lessonId];
@@ -908,6 +1174,20 @@ export async function executeProposalOperations({
         }
         void operationIndex;
     });
+
+    for (const { op, newLessonId, newCardId } of createdLessons) {
+        const verifiedLesson = verifiedLessons[newLessonId];
+        recordCheck('lessons', newLessonId, 'durationperiods', op.addLesson.durationperiods, verifiedLesson?.durationperiods, Boolean(verifiedLesson));
+        recordCheck('lessons', newLessonId, 'count', op.addLesson.count, verifiedLesson?.count, Boolean(verifiedLesson));
+        recordCheck('lessons', newLessonId, 'teacherids', op.addLesson.teacherids, verifiedLesson?.teacherids, Boolean(verifiedLesson));
+        recordCheck('lessons', newLessonId, 'metaclassroomidss', op.addLesson.metaclassroomidss, verifiedLesson?.metaclassroomidss, Boolean(verifiedLesson));
+
+        const verifiedCard = verifiedCards[newCardId];
+        const place = op.placeCard || {};
+        recordCheck('cards', newCardId, 'period', place.period, verifiedCard?.period, Boolean(verifiedCard));
+        recordCheck('cards', newCardId, 'days', place.days, verifiedCard?.days, Boolean(verifiedCard));
+        recordCheck('cards', newCardId, 'classroomids', cleanIdList(place.classroomids), verifiedCard?.classroomids, Boolean(verifiedCard));
+    }
 
     if (!verification.allVerified) {
         return {

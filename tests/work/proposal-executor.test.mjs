@@ -110,6 +110,42 @@ function createSimulator(initialDb = makeDb(), hooks = {}) {
         if (desc?.op === 'fetch') {
             return fetchResponse(desc.needed_part);
         }
+        if (desc?.op === 'add') {
+            const table = desc.data.table;
+            const rows = desc.data.rows || [];
+            const ids = [];
+            if (table === 'lessons') {
+                for (const row of rows) {
+                    const newLessonId = `*l_new_${db.lessons.length + 1}`;
+                    const lesson = { id: newLessonId, ...structuredClone(row) };
+                    lesson.classroomidss = [...new Set(flattenRoomPool(lesson.metaclassroomidss))];
+                    db.lessons.push(lesson);
+                    ids.push(newLessonId);
+                    const count = Number(lesson.count || 1);
+                    for (let i = 0; i < count; i += 1) {
+                        db.cards.push({
+                            id: `*k_new_${db.cards.length + 1}`,
+                            lessonid: newLessonId,
+                            period: '',
+                            days: '',
+                            weeks: '',
+                            classroomids: [],
+                            locked: false,
+                        });
+                    }
+                }
+            }
+            return { r: { type: 'ttuidocdbi', tables: [], data: ids } };
+        }
+        if (desc?.op === 'remove') {
+            const table = desc.data.table;
+            const ids = new Set((desc.data.ids || []).map(String));
+            if (table === 'lessons') {
+                db.lessons = db.lessons.filter(l => !ids.has(String(l.id)));
+                db.cards = db.cards.filter(c => !ids.has(String(c.lessonid)));
+            }
+            return { r: { type: 'ttuidocdbi', tables: [] } };
+        }
         if (desc?.op === 'update') {
             const table = desc.data.table;
             const rows = desc.data.rows || [];
@@ -121,6 +157,19 @@ function createSimulator(initialDb = makeDb(), hooks = {}) {
                     Object.assign(lesson, fields);
                     if (Object.hasOwn(fields, 'metaclassroomidss')) {
                         lesson.classroomidss = [...new Set(flattenRoomPool(lesson.metaclassroomidss))];
+                    }
+                    if (Object.hasOwn(fields, 'count')) {
+                        const targetCount = Number(fields.count);
+                        const owned = db.cards.filter(c => String(c.lessonid) === String(lesson.id));
+                        let excess = owned.length - targetCount;
+                        // EduPage removes unplaced cards first
+                        for (const card of owned) {
+                            if (excess <= 0) break;
+                            if (!card.period && !card.days) {
+                                db.cards = db.cards.filter(c => c.id !== card.id);
+                                excess -= 1;
+                            }
+                        }
                     }
                 }
                 return { r: { type: 'ttuidocdbi', tables: [] } };
@@ -547,4 +596,172 @@ test('buildFinalReceipt sets operator fields, computes canonical SHA-256 hash an
     assert.equal(serialized.includes('__gsh'), false);
     assert.equal(serialized.includes('"link"'), false);
     assert.equal(serialized.includes('"gsh"'), false);
+});
+
+test('executes 4p -> 2p + 2p block split (update durationperiods + add lesson + place auto-card) and verifies', async () => {
+    const simulator = createSimulator();
+    simulator.db.lessons[0].durationperiods = 4;
+
+    const ops = [
+        {
+            entryIndex: 0,
+            kind: 'modified',
+            lessonId: '*l1',
+            cardIds: ['*k1'],
+            lessonPatch: {
+                before: { teacherids: ['*t1'], groupids: ['*g1'], metaclassroomidss: [['*r1']], durationperiods: 4 },
+                after: { teacherids: ['*t1'], groupids: ['*g1'], metaclassroomidss: [['*r1']], durationperiods: 2 },
+            },
+            cardPatches: [{
+                cardId: '*k1',
+                before: { period: '13', days: '00100', classroomids: ['*r1'] },
+                after: { period: '13', days: '00100', classroomids: ['*r1'] },
+            }],
+        },
+        {
+            entryIndex: 1,
+            kind: 'add-lesson',
+            lessonId: null,
+            cardIds: [],
+            addLesson: {
+                subjectid: '*s1',
+                classids: ['*c1'],
+                groupids: ['*g1'],
+                teacherids: ['*t1'],
+                count: 1,
+                durationperiods: 2,
+                metaclassroomidss: [['*r1']],
+                termsdefid: '*5',
+                weeksdefid: '*3',
+                daysdefid: '*6',
+                capacity: '*',
+                seminargroup: null,
+            },
+            placeCard: {
+                period: '13',
+                days: '00010',
+                weeks: '1',
+                classroomids: ['*r1'],
+            },
+        },
+    ];
+
+    const result = await execute(ops, simulator);
+    assert.equal(result.ok, true);
+    assert.equal(result.verification.allVerified, true);
+    assert.equal(simulator.db.lessons[0].durationperiods, 2);
+    assert.equal(simulator.db.lessons.length, 2);
+    const addedLesson = simulator.db.lessons[1];
+    assert.equal(addedLesson.durationperiods, 2);
+    const addedCard = simulator.db.cards.find(c => c.lessonid === addedLesson.id);
+    assert.equal(addedCard.period, '13');
+    assert.equal(addedCard.days, '00010');
+    assert.deepEqual(addedCard.classroomids, ['*r1']);
+});
+
+test('executes 3p + 2p -> 5p block merge (update durationperiods + remove-lesson) and verifies', async () => {
+    const simulator = createSimulator();
+    simulator.db.lessons[0].durationperiods = 3;
+    simulator.db.lessons.push({
+        id: '*l2',
+        subjectid: '*s1',
+        teacherids: ['*t2'],
+        classids: ['*c1'],
+        groupids: ['*g1'],
+        count: 1,
+        durationperiods: 2,
+        metaclassroomidss: [['*r2']],
+        classroomidss: ['*r2'],
+        termsdefid: '*5',
+        weeksdefid: '*3',
+        daysdefid: '*6',
+    });
+    simulator.db.cards.push({
+        id: '*k2',
+        lessonid: '*l2',
+        period: '14',
+        days: '00010',
+        weeks: '1',
+        classroomids: ['*r2'],
+        locked: false,
+    });
+
+    const ops = [
+        {
+            entryIndex: 0,
+            kind: 'modified',
+            lessonId: '*l1',
+            cardIds: ['*k1'],
+            lessonPatch: {
+                before: { teacherids: ['*t1'], groupids: ['*g1'], metaclassroomidss: [['*r1']], durationperiods: 3 },
+                after: { teacherids: ['*t1'], groupids: ['*g1'], metaclassroomidss: [['*r1']], durationperiods: 5 },
+            },
+            cardPatches: [{
+                cardId: '*k1',
+                before: { period: '13', days: '00100', classroomids: ['*r1'] },
+                after: { period: '13', days: '00100', classroomids: ['*r1'] },
+            }],
+        },
+        {
+            entryIndex: 1,
+            kind: 'remove-lesson',
+            lessonId: '*l2',
+            cardIds: ['*k2'],
+            lessonPatch: {
+                before: { teacherids: ['*t2'], groupids: ['*g1'], metaclassroomidss: [['*r2']], durationperiods: 2, count: 1 },
+                after: null,
+            },
+            cardPatches: [{
+                cardId: '*k2',
+                before: { period: '14', days: '00010', classroomids: ['*r2'] },
+                after: null,
+            }],
+        },
+    ];
+
+    const result = await execute(ops, simulator);
+    assert.equal(result.ok, true);
+    assert.equal(result.verification.allVerified, true);
+    assert.equal(simulator.db.lessons.length, 1);
+    assert.equal(simulator.db.lessons[0].durationperiods, 5);
+    assert.equal(simulator.db.cards.some(c => c.id === '*k2'), false);
+});
+
+test('executes detach-card from multi-card lesson by unplacing before decrementing count', async () => {
+    const simulator = createSimulator();
+    simulator.db.lessons[0].count = 2;
+    simulator.db.cards.push({
+        id: '*k1_keep',
+        lessonid: '*l1',
+        period: '13',
+        days: '10000',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const ops = [
+        {
+            entryIndex: 0,
+            kind: 'detach-card',
+            lessonId: '*l1',
+            cardIds: ['*k1'],
+            unplaceCardIds: ['*k1'],
+            lessonPatch: {
+                before: { teacherids: ['*t1'], groupids: ['*g1'], metaclassroomidss: [['*r1']], count: 2 },
+                after: { teacherids: ['*t1'], groupids: ['*g1'], metaclassroomidss: [['*r1']], count: 1 },
+            },
+            cardPatches: [{
+                cardId: '*k1',
+                before: { period: '13', days: '00100', classroomids: ['*r1'] },
+                after: { period: '', days: '', weeks: '' },
+            }],
+        },
+    ];
+
+    const result = await execute(ops, simulator);
+    assert.equal(result.ok, true);
+    assert.equal(simulator.db.lessons[0].count, 1);
+    assert.equal(simulator.db.cards.some(c => c.id === '*k1'), false);
+    assert.equal(simulator.db.cards.some(c => c.id === '*k1_keep'), true);
 });
