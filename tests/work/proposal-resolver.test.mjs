@@ -630,3 +630,350 @@ test('adding a classroom reuses an empty slot before appending a new slot', () =
     assert.deepEqual(op.cardPatches[0].after.classroomids, ['*67', '*66']);
     assert.deepEqual(op.lessonPatch.after.metaclassroomidss, [['*subject'], ['*68', '*66']]);
 });
+
+test('resolves coordinator-approved 4p -> 2p + 2p block split preserving period sum', () => {
+    const tables = makeTables();
+    tables.periods.push(
+        { id: '*p16', period: '16', starttime: '21:15', endtime: '22:00' },
+    );
+    tables.lessons[0].durationperiods = 4;
+    tables.lessons[0].count = 1;
+
+    const normalized = {
+        ...makeNormalized([
+            makeEntry({
+                kind: 'split-root',
+                original: {
+                    slot: { day: 'QUA', start: '19:00', end: '22:00' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{
+                    type: 'time',
+                    from: { day: 'QUA', start: '19:00', end: '22:00' },
+                    to: { day: 'QUA', start: '19:00', end: '20:30' },
+                }],
+            }),
+            {
+                kind: 'split-child',
+                subject: 'DEM2 - Disciplina Exemplo',
+                subjectCode: 'DEM2',
+                class: 'DEM-2AN',
+                group: null,
+                original: null,
+                target: {
+                    slot: { day: 'QUI', start: '19:00', end: '20:30' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{ type: 'time-add', to: { day: 'QUI', start: '19:00', end: '20:30' } }],
+            },
+        ]),
+        reviewFlow: 'coordinator_bypass',
+    };
+
+    const result = resolveProposal(normalized, tables);
+    assert.equal(result.canExecute, true);
+    assert.deepEqual(result.blockers, []);
+    assert.equal(result.operations.length, 2);
+    assert.equal(result.operations[0].kind, 'modified');
+    assert.equal(result.operations[0].lessonPatch.before.durationperiods, 4);
+    assert.equal(result.operations[0].lessonPatch.after.durationperiods, 2);
+    assert.equal(result.operations[1].kind, 'add-lesson');
+    assert.equal(result.operations[1].addLesson.durationperiods, 2);
+    assert.equal(result.operations[1].addLesson.count, 1);
+    assert.equal(result.operations[1].placeCard.period, '13');
+    assert.equal(result.operations[1].placeCard.days, '00010');
+});
+
+test('resolves coordinator-approved 3p + 2p -> 5p block merge with remove-lesson', () => {
+    const tables = makeTables();
+    tables.periods.push(
+        { id: '*p16', period: '16', starttime: '21:15', endtime: '22:00' },
+        { id: '*p17', period: '17', starttime: '22:00', endtime: '22:45' },
+    );
+    tables.lessons[0].durationperiods = 3;
+    tables.lessons[0].count = 1;
+    tables.lessons.push({
+        id: '*l_extra',
+        subjectid: '*s1',
+        teacherids: ['*t1'],
+        classids: ['*c1'],
+        groupids: ['*g1'],
+        count: 1,
+        durationperiods: 2,
+        metaclassroomidss: [['*r1']],
+        classroomidss: [['*r1']],
+    });
+    tables.cards.push({
+        id: '*k_extra',
+        lessonid: '*l_extra',
+        period: '13',
+        days: '00010',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const normalized = {
+        ...makeNormalized([
+            makeEntry({
+                original: {
+                    slot: { day: 'QUA', start: '19:00', end: '21:15' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{
+                    type: 'time',
+                    from: { day: 'QUA', start: '19:00', end: '21:15' },
+                    to: { day: 'QUA', start: '19:00', end: '22:45' },
+                }],
+            }),
+            makeEntry({
+                kind: 'removed',
+                original: {
+                    slot: { day: 'QUI', start: '19:00', end: '20:30' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [],
+            }),
+        ]),
+        reviewFlow: 'coordinator_approver',
+    };
+
+    const result = resolveProposal(normalized, tables);
+    assert.equal(result.canExecute, true);
+    assert.deepEqual(result.blockers, []);
+    const modOp = result.operations.find(op => op.kind === 'modified');
+    const remOp = result.operations.find(op => op.kind === 'remove-lesson');
+    assert.ok(modOp);
+    assert.equal(modOp.lessonPatch.before.durationperiods, 3);
+    assert.equal(modOp.lessonPatch.after.durationperiods, 5);
+    assert.ok(remOp);
+    assert.equal(remOp.lessonId, '*l_extra');
+});
+
+test('blocks block split/merge when period sum is not preserved (PERIOD_SUM_MISMATCH)', () => {
+    const tables = makeTables();
+    tables.periods.push(
+        { id: '*p16', period: '16', starttime: '21:15', endtime: '22:00' },
+    );
+    tables.lessons[0].durationperiods = 4;
+
+    const normalized = {
+        ...makeNormalized([
+            makeEntry({
+                kind: 'split-root',
+                original: {
+                    slot: { day: 'QUA', start: '19:00', end: '22:00' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{
+                    type: 'time',
+                    from: { day: 'QUA', start: '19:00', end: '22:00' },
+                    to: { day: 'QUA', start: '19:00', end: '20:30' },
+                }],
+            }),
+            {
+                kind: 'split-child',
+                subject: 'DEM2 - Disciplina Exemplo',
+                subjectCode: 'DEM2',
+                class: 'DEM-2AN',
+                group: null,
+                original: null,
+                target: {
+                    slot: { day: 'QUI', start: '19:00', end: '19:45' }, // 1p instead of 2p!
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{ type: 'time-add', to: { day: 'QUI', start: '19:00', end: '19:45' } }],
+            },
+        ]),
+        reviewFlow: 'coordinator_bypass',
+    };
+
+    const result = resolveProposal(normalized, tables);
+    assert.equal(result.canExecute, false);
+    assert.ok(result.blockers.some(b => b.code === 'PERIOD_SUM_MISMATCH'));
+});
+
+test('blocks block split/merge when not approved by coordinator (COORDINATOR_APPROVAL_REQUIRED)', () => {
+    const tables = makeTables();
+    tables.lessons[0].durationperiods = 2;
+    tables.lessons.push({
+        id: '*l_extra',
+        subjectid: '*s1',
+        teacherids: ['*t1'],
+        classids: ['*c1'],
+        groupids: ['*g1'],
+        count: 1,
+        durationperiods: 1,
+        metaclassroomidss: [['*r1']],
+        classroomidss: [['*r1']],
+    });
+    tables.cards.push({
+        id: '*k_extra',
+        lessonid: '*l_extra',
+        period: '13',
+        days: '00010',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const normalized = {
+        ...makeNormalized([
+            makeEntry({
+                original: {
+                    slot: { day: 'QUA', start: '19:00', end: '20:30' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{
+                    type: 'time',
+                    from: { day: 'QUA', start: '19:00', end: '20:30' },
+                    to: { day: 'QUA', start: '19:00', end: '21:15' },
+                }],
+            }),
+            makeEntry({
+                kind: 'removed',
+                original: {
+                    slot: { day: 'QUI', start: '19:00', end: '19:45' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [],
+            }),
+        ]),
+        reviewFlow: 'professor',
+    };
+
+    const result = resolveProposal(normalized, tables);
+    assert.equal(result.canExecute, false);
+    assert.ok(result.blockers.some(b => b.code === 'COORDINATOR_APPROVAL_REQUIRED'));
+});
+
+test('detaches card safely from multi-card lesson instead of mutating untouched sibling duration', () => {
+    const tables = makeTables();
+    tables.lessons[0].durationperiods = 2;
+    tables.lessons[0].count = 2;
+    // Untouched sibling card on Monday for the same lesson *l1
+    tables.cards.push({
+        id: '*k1_sib',
+        lessonid: '*l1',
+        period: '13',
+        days: '10000',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+    // Separate 1p lesson on Thursday to merge with *k1 (2p + 1p -> 3p)
+    tables.lessons.push({
+        id: '*l_one',
+        subjectid: '*s1',
+        teacherids: ['*t1'],
+        classids: ['*c1'],
+        groupids: ['*g1'],
+        count: 1,
+        durationperiods: 1,
+        metaclassroomidss: [['*r1']],
+        classroomidss: [['*r1']],
+    });
+    tables.cards.push({
+        id: '*k_one',
+        lessonid: '*l_one',
+        period: '13',
+        days: '00010',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const normalized = {
+        ...makeNormalized([
+            makeEntry({
+                original: {
+                    slot: { day: 'QUA', start: '19:00', end: '20:30' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{
+                    type: 'time',
+                    from: { day: 'QUA', start: '19:00', end: '20:30' },
+                    to: { day: 'QUA', start: '19:00', end: '21:15' },
+                }],
+            }),
+            makeEntry({
+                kind: 'removed',
+                original: {
+                    slot: { day: 'QUI', start: '19:00', end: '19:45' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [],
+            }),
+        ]),
+        reviewFlow: 'coordinator_bypass',
+    };
+
+    const result = resolveProposal(normalized, tables);
+    assert.equal(result.canExecute, true);
+    const detachOp = result.operations.find(op => op.kind === 'detach-card');
+    const addOp = result.operations.find(op => op.kind === 'add-lesson');
+    const remOp = result.operations.find(op => op.kind === 'remove-lesson');
+    assert.ok(detachOp);
+    assert.equal(detachOp.lessonId, '*l1');
+    assert.deepEqual(detachOp.unplaceCardIds, ['*k1']);
+    assert.equal(detachOp.lessonPatch.after.count, 1);
+    assert.ok(addOp);
+    assert.equal(addOp.addLesson.durationperiods, 3);
+    assert.ok(remOp);
+    assert.equal(remOp.lessonId, '*l_one');
+});
+
+test('matches consecutive 2p + 2p cards of the same lesson as a 4p merged TrocaAula block and moves both', () => {
+    const tables = makeTables();
+    tables.periods.push({ id: '*p16', period: '16', starttime: '21:15', endtime: '22:00' });
+    tables.lessons[0].durationperiods = 2;
+    tables.lessons[0].count = 2;
+    // Card 1: QUA P13-P14 (19:00-20:30), Card 2: QUA P15-P16 (20:30-22:00)
+    tables.cards[0].period = '13';
+    tables.cards[0].days = '00100';
+    tables.cards.push({
+        id: '*k1_part2',
+        lessonid: '*l1',
+        period: '15',
+        days: '00100',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const result = resolveProposal(makeNormalized([
+        makeEntry({
+            original: {
+                slot: { day: 'QUA', start: '19:00', end: '22:00' },
+                professors: ['Docente A'],
+                classrooms: ['Lab 1'],
+            },
+            changes: [{
+                type: 'time',
+                from: { day: 'QUA', start: '19:00', end: '22:00' },
+                to: { day: 'QUI', start: '19:00', end: '22:00' },
+            }],
+        }),
+    ]), tables);
+
+    assert.equal(result.canExecute, true);
+    assert.deepEqual(result.blockers, []);
+    assert.equal(result.operations.length, 1);
+    const op = result.operations[0];
+    assert.deepEqual(op.cardIds, ['*k1', '*k1_part2']);
+    assert.equal(op.cardPatches.length, 2);
+    assert.equal(op.cardPatches[0].after.period, '13');
+    assert.equal(op.cardPatches[0].after.days, '00010');
+    assert.equal(op.cardPatches[1].after.period, '15');
+    assert.equal(op.cardPatches[1].after.days, '00010');
+});

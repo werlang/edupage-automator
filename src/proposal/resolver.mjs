@@ -14,6 +14,7 @@ const DAY_BITMASKS = {
 };
 
 const POOL_TOKENS = new Set(['*subject', '*teacher', '*normal']);
+const COORDINATOR_REVIEW_FLOWS = new Set(['coordinator_approver', 'coordinator_bypass']);
 
 /**
  * Descriptor used to fetch all tables needed for proposal resolution.
@@ -701,6 +702,80 @@ function getSlotExpandedPool(lesson, originalPool, originalCardRoomIds, slotInde
 }
 
 /**
+ * Builds an ordered period index for consecutive card chain resolution.
+ *
+ * @param {Record<string, unknown>[]} periods Fresh periods table.
+ * @returns {{ ordered: string[], indexOf: Map<string, number> }} Period order index.
+ */
+function buildPeriodIndex(periods) {
+    const sorted = [...toArray(periods)]
+        .filter(row => row && row.period !== undefined && row.period !== null)
+        .sort((a, b) => {
+            const na = Number(a.period);
+            const nb = Number(b.period);
+            if (!Number.isNaN(na) && !Number.isNaN(nb) && na !== nb) return na - nb;
+            return String(a.starttime || '').localeCompare(String(b.starttime || ''));
+        });
+    const ordered = [];
+    const indexOf = new Map();
+    for (const row of sorted) {
+        const key = String(row.period).trim();
+        if (!key || indexOf.has(key)) continue;
+        indexOf.set(key, ordered.length);
+        ordered.push(key);
+    }
+    return { ordered, indexOf };
+}
+
+/**
+ * Finds a chain of consecutive cards of the same lesson on the same day whose
+ * combined duration matches the expected block duration (e.g. 2p + 2p = 4p).
+ *
+ * @param {Record<string, unknown>} lesson Lesson row.
+ * @param {Record<string, unknown>} startCard First card in the chain.
+ * @param {number} expectedDuration Total expected durationperiods.
+ * @param {Record<string, unknown>[]} cardsForGroup Unclaimed cards for this group.
+ * @param {{ ordered: string[], indexOf: Map<string, number> }} periodIndex Ordered period index.
+ * @param {boolean} checkClassroom Whether to match original classroom set on each card.
+ * @param {string[]} originalClassroomSet Expected classroom IDs.
+ * @returns {Record<string, unknown>[]|null} Chain of cards or null.
+ */
+function findConsecutiveCardChain(
+    lesson,
+    startCard,
+    expectedDuration,
+    cardsForGroup,
+    periodIndex,
+    checkClassroom,
+    originalClassroomSet,
+) {
+    const unitDuration = Number(lesson.durationperiods || 1);
+    if (!Number.isFinite(unitDuration) || unitDuration <= 0 || unitDuration >= expectedDuration) return null;
+    if (expectedDuration % unitDuration !== 0) return null;
+
+    const startIdx = periodIndex.indexOf.get(String(startCard.period ?? '').trim());
+    if (startIdx === undefined) return null;
+
+    const chain = [startCard];
+    const usedIds = new Set([String(startCard.id)]);
+    let covered = unitDuration;
+    while (covered < expectedDuration) {
+        const nextPeriod = periodIndex.ordered[startIdx + covered];
+        if (!nextPeriod) return null;
+        const nextCard = cardsForGroup.find(c => !usedIds.has(String(c.id))
+            && String(c.lessonid) === String(lesson.id)
+            && String(c.days ?? '').trim() === String(startCard.days ?? '').trim()
+            && String(c.period ?? '').trim() === nextPeriod
+            && (!checkClassroom || sameIdSet(cleanIdList(c.classroomids), originalClassroomSet)));
+        if (!nextCard) return null;
+        chain.push(nextCard);
+        usedIds.add(String(nextCard.id));
+        covered += unitDuration;
+    }
+    return chain;
+}
+
+/**
  * Builds the lesson patch before/after objects and ensures each target card room
  * belongs to its corresponding slot in lessons.metaclassroomidss (adding new slots
  * when simultaneous rooms exceed the current slot count).
@@ -711,7 +786,7 @@ function getSlotExpandedPool(lesson, originalPool, originalCardRoomIds, slotInde
  * @param {string[]} [originalCardRoomIds=[]] Rooms already assigned to the original card (implicitly in pool).
  * @returns {{ before: object, after: object }} Lesson patch.
  */
-function buildLessonPatch(lesson, targetTeacherIds, targetRoomIds, originalCardRoomIds = []) {
+function buildLessonPatch(lesson, targetTeacherIds, targetRoomIds, originalCardRoomIds = [], targetDurationPeriods = null) {
     const originalPool = cloneSlots(lesson.metaclassroomidss);
     const targetPool = cloneSlots(originalPool);
     const targetRooms = stringListPreserveEmpty(targetRoomIds);
@@ -728,17 +803,64 @@ function buildLessonPatch(lesson, targetTeacherIds, targetRoomIds, originalCardR
         }
     }
 
+    const before = {
+        teacherids: cleanIdList(lesson.teacherids),
+        groupids: cleanIdList(lesson.groupids),
+        metaclassroomidss: originalPool,
+    };
+    const after = {
+        teacherids: cleanIdList(targetTeacherIds),
+        groupids: cleanIdList(lesson.groupids),
+        metaclassroomidss: targetPool,
+    };
+    if (targetDurationPeriods !== null && targetDurationPeriods !== undefined) {
+        const currentDuration = lesson.durationperiods === undefined || lesson.durationperiods === null
+            ? null
+            : Number(lesson.durationperiods);
+        if (currentDuration !== Number(targetDurationPeriods)) {
+            before.durationperiods = currentDuration;
+            after.durationperiods = Number(targetDurationPeriods);
+        }
+    }
+
+    return { before, after };
+}
+
+/**
+ * Builds an add-lesson payload for a newly split/reblocked 1-card lesson,
+ * inheriting timetable metadata from a template lesson when available.
+ *
+ * @param {object} params Parameters.
+ * @returns {object} Payload suitable for EduPage `op: 'add', table: 'lessons'`.
+ */
+function buildAddLessonPayload({
+    subjectId,
+    classId,
+    groupId,
+    teacherIds,
+    durationperiods,
+    targetRoomIds,
+    templateLesson = null,
+}) {
+    const rooms = cleanIdList(targetRoomIds);
+    const metaclassroomidss = rooms.length > 0
+        ? rooms.map(roomId => [roomId])
+        : (templateLesson && Array.isArray(templateLesson.metaclassroomidss) && templateLesson.metaclassroomidss.length > 0
+            ? cloneSlots(templateLesson.metaclassroomidss)
+            : [['*subject']]);
     return {
-        before: {
-            teacherids: cleanIdList(lesson.teacherids),
-            groupids: cleanIdList(lesson.groupids),
-            metaclassroomidss: originalPool,
-        },
-        after: {
-            teacherids: cleanIdList(targetTeacherIds),
-            groupids: cleanIdList(lesson.groupids),
-            metaclassroomidss: targetPool,
-        },
+        subjectid: String(subjectId),
+        classids: [String(classId)],
+        groupids: [String(groupId)],
+        teacherids: cleanIdList(teacherIds),
+        count: 1,
+        durationperiods: Number(durationperiods),
+        metaclassroomidss,
+        termsdefid: String(templateLesson?.termsdefid || '*5'),
+        weeksdefid: String(templateLesson?.weeksdefid || '*3'),
+        daysdefid: String(templateLesson?.daysdefid || '*6'),
+        capacity: '*',
+        seminargroup: templateLesson?.seminargroup ?? null,
     };
 }
 
@@ -753,14 +875,47 @@ function buildLessonPatch(lesson, targetTeacherIds, targetRoomIds, originalCardR
  */
 function detectCollisions(operations, lessons, cards) {
     const simulatedLessons = lessons.map(cloneValue);
-    const simulatedCards = cards.map(cloneValue);
+    let simulatedCards = cards.map(cloneValue);
     const lessonsById = new Map(simulatedLessons.map(lesson => [String(lesson.id), lesson]));
     const cardsById = new Map(simulatedCards.map(card => [String(card.id), card]));
+    const removedCardIds = new Set();
+    const virtualEntries = [];
 
-    for (const operation of operations) {
+    operations.forEach((operation, opIndex) => {
+        if (operation.kind === 'remove-lesson') {
+            for (const cardId of toArray(operation.cardIds)) removedCardIds.add(String(cardId));
+            return;
+        }
+        if (operation.kind === 'detach-card') {
+            for (const cardId of toArray(operation.unplaceCardIds || operation.cardIds)) removedCardIds.add(String(cardId));
+            const lesson = lessonsById.get(String(operation.lessonId));
+            if (lesson && operation.lessonPatch?.after && Object.hasOwn(operation.lessonPatch.after, 'count')) {
+                lesson.count = operation.lessonPatch.after.count;
+            }
+            return;
+        }
+        if (operation.kind === 'add-lesson' && operation.addLesson && operation.placeCard) {
+            const vLessonId = `__new_lesson_${opIndex}`;
+            const vCardId = `__new_card_${opIndex}`;
+            const vLesson = { id: vLessonId, ...cloneValue(operation.addLesson) };
+            const vCard = {
+                id: vCardId,
+                lessonid: vLessonId,
+                period: String(operation.placeCard.period ?? ''),
+                days: String(operation.placeCard.days ?? ''),
+                weeks: String(operation.placeCard.weeks ?? '1'),
+                classroomids: stringListPreserveEmpty(operation.placeCard.classroomids),
+            };
+            simulatedLessons.push(vLesson);
+            simulatedCards.push(vCard);
+            lessonsById.set(vLessonId, vLesson);
+            cardsById.set(vCardId, vCard);
+            virtualEntries.push({ operation, lesson: vLesson, card: vCard });
+            return;
+        }
         const lesson = lessonsById.get(String(operation.lessonId));
         if (lesson && operation.lessonPatch?.after) {
-            for (const field of ['teacherids', 'metaclassroomidss', 'groupids']) {
+            for (const field of ['teacherids', 'metaclassroomidss', 'groupids', 'durationperiods', 'count']) {
                 if (Object.hasOwn(operation.lessonPatch.after, field)) {
                     lesson[field] = cloneValue(operation.lessonPatch.after[field]);
                 }
@@ -775,75 +930,97 @@ function detectCollisions(operations, lessons, cards) {
                 }
             }
         }
+    });
+
+    if (removedCardIds.size > 0) {
+        simulatedCards = simulatedCards.filter(card => !removedCardIds.has(String(card.id)));
     }
 
     const warnings = [];
+    const checkTargetCard = (operation, lesson, card, targetPeriod, targetDays, targetClassroomIds) => {
+        if (!targetPeriod || !targetDays) return;
+        for (const otherCard of simulatedCards) {
+            if (String(otherCard.id) === String(card.id)) continue;
+            if (String(otherCard.period ?? '') !== targetPeriod
+                || String(otherCard.days ?? '') !== targetDays) {
+                continue;
+            }
+            const otherLesson = lessonsById.get(String(otherCard.lessonid));
+            if (!otherLesson) continue;
+
+            if (intersects(lesson.classids, otherLesson.classids)) {
+                warnings.push({
+                    code: 'DESTINATION_COLLISION',
+                    type: 'class',
+                    entryIndex: operation.entryIndex,
+                    cardId: String(card.id),
+                    conflictingCardId: String(otherCard.id),
+                    conflictingLessonId: String(otherLesson.id),
+                    message: `Conflito de turma/horário no destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
+                });
+            } else if (intersects(lesson.groupids, otherLesson.groupids)) {
+                warnings.push({
+                    code: 'DESTINATION_COLLISION',
+                    type: 'group',
+                    entryIndex: operation.entryIndex,
+                    cardId: String(card.id),
+                    conflictingCardId: String(otherCard.id),
+                    conflictingLessonId: String(otherLesson.id),
+                    message: `Conflito de grupo/horário no destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
+                });
+            }
+
+            if (intersects(lesson.teacherids, otherLesson.teacherids)) {
+                warnings.push({
+                    code: 'DESTINATION_COLLISION',
+                    type: 'teacher',
+                    entryIndex: operation.entryIndex,
+                    cardId: String(card.id),
+                    conflictingCardId: String(otherCard.id),
+                    conflictingLessonId: String(otherLesson.id),
+                    message: `Conflito de professor no horário de destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
+                });
+            }
+
+            if (intersects(targetClassroomIds, otherCard.classroomids)) {
+                warnings.push({
+                    code: 'DESTINATION_COLLISION',
+                    type: 'classroom',
+                    entryIndex: operation.entryIndex,
+                    cardId: String(card.id),
+                    conflictingCardId: String(otherCard.id),
+                    conflictingLessonId: String(otherLesson.id),
+                    message: `Conflito de sala no horário de destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
+                });
+            }
+        }
+    };
+
     for (const operation of operations) {
+        if (operation.kind !== 'modified') continue;
         const lesson = lessonsById.get(String(operation.lessonId));
         for (const patch of toArray(operation.cardPatches)) {
             const card = cardsById.get(String(patch.cardId));
             if (!lesson || !card || !patch.after) continue;
-            const targetPeriod = String(patch.after.period ?? card.period ?? '');
-            const targetDays = String(patch.after.days ?? card.days ?? '');
-            if (!targetPeriod || !targetDays) continue;
-            const targetClassroomIds = cleanIdList(patch.after.classroomids ?? card.classroomids);
-
-            for (const otherCard of simulatedCards) {
-                if (String(otherCard.id) === String(card.id)) continue;
-                if (String(otherCard.period ?? '') !== targetPeriod
-                    || String(otherCard.days ?? '') !== targetDays) {
-                    continue;
-                }
-                const otherLesson = lessonsById.get(String(otherCard.lessonid));
-                if (!otherLesson) continue;
-
-                if (intersects(lesson.classids, otherLesson.classids)) {
-                    warnings.push({
-                        code: 'DESTINATION_COLLISION',
-                        type: 'class',
-                        entryIndex: operation.entryIndex,
-                        cardId: String(card.id),
-                        conflictingCardId: String(otherCard.id),
-                        conflictingLessonId: String(otherLesson.id),
-                        message: `Conflito de turma/horário no destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
-                    });
-                } else if (intersects(lesson.groupids, otherLesson.groupids)) {
-                    warnings.push({
-                        code: 'DESTINATION_COLLISION',
-                        type: 'group',
-                        entryIndex: operation.entryIndex,
-                        cardId: String(card.id),
-                        conflictingCardId: String(otherCard.id),
-                        conflictingLessonId: String(otherLesson.id),
-                        message: `Conflito de grupo/horário no destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
-                    });
-                }
-
-                if (intersects(lesson.teacherids, otherLesson.teacherids)) {
-                    warnings.push({
-                        code: 'DESTINATION_COLLISION',
-                        type: 'teacher',
-                        entryIndex: operation.entryIndex,
-                        cardId: String(card.id),
-                        conflictingCardId: String(otherCard.id),
-                        conflictingLessonId: String(otherLesson.id),
-                        message: `Conflito de professor no horário de destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
-                    });
-                }
-
-                if (intersects(targetClassroomIds, otherCard.classroomids)) {
-                    warnings.push({
-                        code: 'DESTINATION_COLLISION',
-                        type: 'classroom',
-                        entryIndex: operation.entryIndex,
-                        cardId: String(card.id),
-                        conflictingCardId: String(otherCard.id),
-                        conflictingLessonId: String(otherLesson.id),
-                        message: `Conflito de sala no horário de destino com o cartão ${otherCard.id} (aula ${otherLesson.id}).`,
-                    });
-                }
-            }
+            checkTargetCard(
+                operation,
+                lesson,
+                card,
+                String(patch.after.period ?? card.period ?? ''),
+                String(patch.after.days ?? card.days ?? ''),
+                cleanIdList(patch.after.classroomids ?? card.classroomids),
+            );
         }
+    }
+    for (const { operation, lesson, card } of virtualEntries) {
+        checkTargetCard(
+            operation,
+            lesson,
+            card,
+            String(card.period ?? ''),
+            String(card.days ?? ''),
+            cleanIdList(card.classroomids),
+        );
     }
 
     return warnings;
@@ -885,6 +1062,10 @@ export function resolveProposal(normalized = {}, tables = {}) {
         });
     }
     const operations = [];
+    const resolvedEntries = [];
+    const claimedCardIds = new Set();
+    const isCoordinatorApproved = COORDINATOR_REVIEW_FLOWS.has(envelope.reviewFlow);
+    const periodIndex = buildPeriodIndex(periods);
 
     if (entries.length === 0) {
         addBlocker(blockers, {
@@ -894,16 +1075,19 @@ export function resolveProposal(normalized = {}, tables = {}) {
         });
     }
 
+    const SUPPORTED_KINDS = new Set(['modified', 'split-root', 'split-child', 'removed']);
+
     entries.forEach((entry, entryIndex) => {
         if (!entry || typeof entry !== 'object') return;
 
+        const kind = entry.kind || 'modified';
         const hasEntryBlockerBefore = blockers.some(blocker => blocker.entryIndex === entryIndex);
-        if (entry.kind && entry.kind !== 'modified') {
+        if (!SUPPORTED_KINDS.has(kind)) {
             if (!hasEntryBlockerBefore) {
                 addBlocker(blockers, {
-                    code: entry.kind === 'snapshot' ? 'SNAPSHOT_BLOCKED' : 'UNSUPPORTED_CHANGE_IN_V1',
+                    code: kind === 'snapshot' ? 'SNAPSHOT_BLOCKED' : 'UNSUPPORTED_CHANGE_IN_V1',
                     entryIndex,
-                    message: `Entrada do tipo "${entry.kind}" não é suportada na v1. Aplique manualmente no TT.`,
+                    message: `Entrada do tipo "${kind}" não é suportada na v1. Aplique manualmente no TT.`,
                 });
             }
             return;
@@ -929,7 +1113,10 @@ export function resolveProposal(normalized = {}, tables = {}) {
         }
 
         const changes = toArray(entry.changes);
-        const unsupportedChange = changes.find(change => !['time', 'professor', 'classroom'].includes(change?.type));
+        const allowedChangeTypes = kind === 'split-child'
+            ? ['time-add', 'time', 'professor', 'classroom']
+            : ['time', 'professor', 'classroom'];
+        const unsupportedChange = changes.find(change => !allowedChangeTypes.includes(change?.type));
         if (unsupportedChange) {
             addBlocker(blockers, {
                 code: 'UNSUPPORTED_CHANGE_IN_V1',
@@ -948,11 +1135,56 @@ export function resolveProposal(normalized = {}, tables = {}) {
             : null;
         if (!subject || !classRow || !groupRow) return;
 
+        const bucketKey = `${subject.id}::${classRow.id}::${groupRow.id}`;
+
+        // split-child has no original card in EduPage; resolve only its target slot, teachers and rooms.
+        if (kind === 'split-child') {
+            const timeAddChange = changes.find(change => change?.type === 'time-add');
+            const targetSlot = entry.target?.slot || timeAddChange?.to || null;
+            const targetSlotInfo = resolveSlot(targetSlot, periods, blockers, entryIndex, 'destino');
+            const targetTeachers = resolveEntityNames(
+                entry.target?.professors || [],
+                teachers,
+                teacherRowMatchesName,
+                'teacher',
+                blockers,
+                entryIndex,
+                toArray(entry.hints?.teacherIds),
+            );
+            const targetClassrooms = resolveEntityNames(
+                entry.target?.classrooms || [],
+                classrooms,
+                classroomRowMatchesName,
+                'classroom',
+                blockers,
+                entryIndex,
+                toArray(entry.hints?.classroomIds),
+            );
+            if (blockers.length > blockerCountBeforeEntry || !targetSlotInfo) return;
+            resolvedEntries.push({
+                entryIndex,
+                entry,
+                kind,
+                bucketKey,
+                subject,
+                classRow,
+                groupRow,
+                beforeDuration: 0,
+                afterDuration: targetSlotInfo.durationperiods,
+                targetSlotInfo,
+                targetTeacherIds: targetTeachers.ids,
+                targetClassroomIds: targetClassrooms.ids,
+            });
+            return;
+        }
+
         const slot = entry.original?.slot;
         const originalSlotInfo = resolveSlot(slot, periods, blockers, entryIndex, 'original');
         const timeChange = changes.find(change => change?.type === 'time');
-        const targetSlot = timeChange?.to || slot;
-        const targetSlotInfo = resolveSlot(targetSlot, periods, blockers, entryIndex, 'destino');
+        const targetSlot = kind === 'removed' ? slot : (timeChange?.to || slot);
+        const targetSlotInfo = kind === 'removed'
+            ? originalSlotInfo
+            : resolveSlot(targetSlot, periods, blockers, entryIndex, 'destino');
         if (!originalSlotInfo || !targetSlotInfo) return;
 
         const originalTeachers = resolveEntityNames(
@@ -992,10 +1224,10 @@ export function resolveProposal(normalized = {}, tables = {}) {
 
         const hasClassroomChange = changes.some(change => change?.type === 'classroom');
         const hasTimeChange = Boolean(timeChange);
-        const checkAllFields = !hasProfessorChange && !hasClassroomChange && !hasTimeChange;
+        const checkAllFields = kind === 'removed' || (!hasProfessorChange && !hasClassroomChange && !hasTimeChange);
         const checkProfessor = hasProfessorChange || checkAllFields;
         const checkClassroom = hasClassroomChange || checkAllFields;
-        const checkTime = hasTimeChange || checkAllFields;
+        const checkTime = hasTimeChange || checkAllFields || kind === 'split-root';
         let classroomDeltas = [];
         if (hasClassroomChange) {
             classroomDeltas = resolveEntityChangeDeltas(
@@ -1029,7 +1261,8 @@ export function resolveProposal(normalized = {}, tables = {}) {
             return;
         }
 
-        const cardsForGroup = cards.filter(card => lessonsForGroup.some(lesson => String(lesson.id) === String(card.lessonid)));
+        const cardsForGroup = cards.filter(card => !claimedCardIds.has(String(card.id))
+            && lessonsForGroup.some(lesson => String(lesson.id) === String(card.lessonid)));
         const slotPairs = [];
         for (const lesson of lessonsForGroup) {
             for (const card of cardsForGroup) {
@@ -1041,13 +1274,21 @@ export function resolveProposal(normalized = {}, tables = {}) {
         }
 
         let candidatePairs = slotPairs;
+        const entrySummary = [
+            entry.subject,
+            entry.class,
+            entry.group,
+            slot ? `${slot.day} ${slot.start}–${slot.end}` : null,
+        ].filter(Boolean).join(' · ');
+        const entryPrefix = entrySummary ? `#${entryIndex} (${entrySummary}): ` : `#${entryIndex}: `;
+
         if (candidatePairs.length === 0) {
             if (cardsForGroup.length === 0) {
                 addBlocker(blockers, {
                     code: 'MISSING_ENTITY',
                     entityType: 'card',
                     entryIndex,
-                    message: 'Cartão original da aula não encontrado no EduPage. Aplique manualmente no TT.',
+                    message: `${entryPrefix}Cartão original da aula não encontrado no EduPage. Aplique manualmente no TT.`,
                 });
                 return;
             }
@@ -1056,7 +1297,7 @@ export function resolveProposal(normalized = {}, tables = {}) {
                     code: 'STALE_ORIGINAL_STATE',
                     entityType: 'card',
                     entryIndex,
-                    message: 'Estado atual do cartão no EduPage diverge do originalState (cartão ausente no slot original). Aplique manualmente no TT.',
+                    message: `${entryPrefix}Estado atual do cartão no EduPage diverge do originalState (cartão ausente no slot original ${originalSlotInfo.day} P${originalSlotInfo.period}). Aplique manualmente no TT.`,
                 });
                 return;
             }
@@ -1070,26 +1311,66 @@ export function resolveProposal(normalized = {}, tables = {}) {
         }
 
         const originalClassroomSet = cleanIdList(originalClassrooms.ids);
-        let validPairs = candidatePairs.filter(({ lesson, card }) => {
-            if (checkProfessor && !sameIdSet(lesson.teacherids, originalTeachers.ids)) return false;
-            if (checkClassroom && !sameIdSet(cleanIdList(card.classroomids), originalClassroomSet)) return false;
-            if (checkTime && lesson.durationperiods !== undefined && lesson.durationperiods !== null
-                && Number(lesson.durationperiods) !== originalSlotInfo.durationperiods) {
-                return false;
+        let validPairs = [];
+        for (const { lesson, card } of candidatePairs) {
+            if (checkProfessor && !sameIdSet(lesson.teacherids, originalTeachers.ids)) continue;
+            if (checkClassroom && !sameIdSet(cleanIdList(card.classroomids), originalClassroomSet)) continue;
+            const lessonDur = lesson.durationperiods === undefined || lesson.durationperiods === null
+                ? null
+                : Number(lesson.durationperiods);
+            if (!checkTime || lessonDur === null || lessonDur === originalSlotInfo.durationperiods) {
+                validPairs.push({ lesson, card, chainCards: [card] });
+                continue;
             }
-            return true;
-        });
+            if (lessonDur < originalSlotInfo.durationperiods) {
+                const chain = findConsecutiveCardChain(
+                    lesson,
+                    card,
+                    originalSlotInfo.durationperiods,
+                    cardsForGroup,
+                    periodIndex,
+                    checkClassroom,
+                    originalClassroomSet,
+                );
+                if (chain) {
+                    validPairs.push({ lesson, card, chainCards: chain });
+                }
+            }
+        }
 
         if (validPairs.length === 0) {
-            const checkedLabels = [];
-            if (checkProfessor) checkedLabels.push('professores');
-            if (checkClassroom) checkedLabels.push('salas');
-            if (checkTime) checkedLabels.push('duração');
+            const teacherName = id => {
+                const row = teachers.find(item => String(item.id) === String(id));
+                return row ? `${row.short || row.name} (${id})` : String(id);
+            };
+            const classroomName = id => {
+                const row = classrooms.find(item => String(item.id) === String(id));
+                return row ? `${row.short || row.name} (${id})` : String(id);
+            };
+            const sample = candidatePairs[0];
+            const diffs = [];
+            if (checkProfessor && (!sample || !sameIdSet(sample.lesson.teacherids, originalTeachers.ids))) {
+                const exp = originalTeachers.ids.map(teacherName).join(', ') || '—';
+                const cur = sample ? cleanIdList(sample.lesson.teacherids).map(teacherName).join(', ') || '—' : '—';
+                diffs.push(`professores: esperado [${exp}], no TT [${cur}]`);
+            }
+            if (checkClassroom && (!sample || !sameIdSet(cleanIdList(sample.card.classroomids), originalClassroomSet))) {
+                const exp = originalClassroomSet.map(classroomName).join(', ') || '—';
+                const cur = sample ? cleanIdList(sample.card.classroomids).map(classroomName).join(', ') || '—' : '—';
+                diffs.push(`salas: esperado [${exp}], no TT [${cur}]`);
+            }
+            if (checkTime && (!sample || (sample.lesson.durationperiods !== undefined && sample.lesson.durationperiods !== null
+                && Number(sample.lesson.durationperiods) !== originalSlotInfo.durationperiods))) {
+                const curDur = sample?.lesson?.durationperiods ?? '?';
+                diffs.push(`duração: esperada ${originalSlotInfo.durationperiods}p, no TT ${curDur}p`);
+            }
+            const ref = sample ? ` [aula ${sample.lesson.id} / cartão ${sample.card.id}]` : '';
+            const detail = diffs.length ? diffs.join('; ') : 'estado divergente';
             addBlocker(blockers, {
                 code: 'STALE_ORIGINAL_STATE',
                 entityType: 'lesson',
                 entryIndex,
-                message: `Estado atual da aula/cartão no EduPage diverge do originalState (${checkedLabels.join(', ')}). Aplique manualmente no TT.`,
+                message: `${entryPrefix}Estado atual no EduPage diverge do originalState${ref} — ${detail}. Aplique manualmente no TT.`,
             });
             return;
         }
@@ -1119,7 +1400,9 @@ export function resolveProposal(normalized = {}, tables = {}) {
             return;
         }
 
-        const { lesson, card } = validPairs[0];
+        const { lesson, card, chainCards = [card] } = validPairs[0];
+        for (const c of chainCards) claimedCardIds.add(String(c.id));
+
         if (!hasProfessorChange) {
             targetTeacherIds = stringListPreserveEmpty(lesson.teacherids);
         }
@@ -1127,50 +1410,330 @@ export function resolveProposal(normalized = {}, tables = {}) {
         const targetClassroomIds = hasClassroomChange
             ? applyClassroomChangesToCard(originalCardRoomIds, classroomDeltas)
             : originalCardRoomIds;
-        const lessonPatch = buildLessonPatch(
-            lesson,
-            targetTeacherIds,
-            targetClassroomIds,
-            originalCardRoomIds,
-        );
-        const cardBefore = {
-            period: String(card.period ?? ''),
-            days: String(card.days ?? ''),
-            classroomids: stringListPreserveEmpty(card.classroomids),
-        };
-        const cardAfter = {
-            period: hasTimeChange ? String(targetSlotInfo.period) : String(card.period ?? ''),
-            days: hasTimeChange ? String(targetSlotInfo.days) : String(card.days ?? ''),
-            classroomids: stringListPreserveEmpty(targetClassroomIds),
-        };
-        const notes = [];
-        if (originalSlotInfo.durationperiods > 1 && originalSlotInfo.period === targetSlotInfo.period) {
-            notes.push(`Aula de ${originalSlotInfo.durationperiods} períodos no slot original.`);
-        }
-        if (originalSlotInfo.period !== targetSlotInfo.period || originalSlotInfo.days !== targetSlotInfo.days) {
-            notes.push(`Horário alterado de ${originalSlotInfo.day} (${originalSlotInfo.period}) para ${targetSlotInfo.day} (${targetSlotInfo.period}).`);
-        }
 
-        operations.push({
+        resolvedEntries.push({
             entryIndex,
-            kind: 'modified',
-            lessonId: String(lesson.id),
-            cardIds: [String(card.id)],
-            lessonPatch,
-            cardPatches: [{
-                cardId: String(card.id),
-                before: cardBefore,
-                after: cardAfter,
-            }],
-            confidence: 'high',
-            notes: notes.join(' '),
-            missing: [],
+            entry,
+            kind,
+            bucketKey,
+            subject,
+            classRow,
+            groupRow,
+            lesson,
+            card,
+            chainCards,
+            hasClassroomChange,
+            classroomDeltas,
+            originalSlotInfo,
+            targetSlotInfo,
+            hasTimeChange,
+            beforeDuration: originalSlotInfo.durationperiods,
+            afterDuration: kind === 'removed' ? 0 : targetSlotInfo.durationperiods,
+            targetTeacherIds,
+            originalCardRoomIds,
+            targetClassroomIds,
         });
     });
 
+    // Pass 2: group by (subject, class, group), enforce reblocking invariants and emit operations.
+    const buckets = new Map();
+    for (const item of resolvedEntries) {
+        if (!buckets.has(item.bucketKey)) buckets.set(item.bucketKey, []);
+        buckets.get(item.bucketKey).push(item);
+    }
+
+    let emittedEntryCount = 0;
+    for (const bucketItems of buckets.values()) {
+        const isReblocking = bucketItems.some(item => item.kind !== 'modified' || item.beforeDuration !== item.afterDuration);
+        if (isReblocking) {
+            const sample = bucketItems[0];
+            const bucketLabel = [sample.entry.subject, sample.entry.class, sample.entry.group].filter(Boolean).join(' · ');
+            if (!isCoordinatorApproved) {
+                addBlocker(blockers, {
+                    code: 'COORDINATOR_APPROVAL_REQUIRED',
+                    entityType: 'lesson',
+                    entryIndex: sample.entryIndex,
+                    message: `${bucketLabel}: quebra/junção de blocos didáticos exige aprovação da coordenação (coordinator_approver ou coordinator_bypass). Aplique manualmente no TT.`,
+                });
+                continue;
+            }
+            const beforeSum = bucketItems.reduce((sum, item) => sum + Number(item.beforeDuration || 0), 0);
+            const afterSum = bucketItems.reduce((sum, item) => sum + Number(item.afterDuration || 0), 0);
+            if (beforeSum !== afterSum) {
+                addBlocker(blockers, {
+                    code: 'PERIOD_SUM_MISMATCH',
+                    entityType: 'lesson',
+                    entryIndex: sample.entryIndex,
+                    message: `${bucketLabel}: soma de períodos na quebra/junção de blocos diverge (antes: ${beforeSum}p, depois: ${afterSum}p). A carga total deve ser preservada.`,
+                });
+                continue;
+            }
+        }
+
+        // Group removed and duration-changing entries by lessonId so multi-card lessons are handled safely.
+        const lessonCardCounts = new Map();
+        const removedByLesson = new Map();
+        const reblockedByLesson = new Map();
+        for (const item of bucketItems) {
+            if (!item.lesson) continue;
+            const lid = String(item.lesson.id);
+            if (!lessonCardCounts.has(lid)) {
+                const countFromField = Number(item.lesson.count || 0);
+                const countFromCards = cards.filter(c => String(c.lessonid) === lid).length;
+                lessonCardCounts.set(lid, Math.max(countFromField, countFromCards, 1));
+            }
+            if (item.kind === 'removed') {
+                if (!removedByLesson.has(lid)) removedByLesson.set(lid, []);
+                removedByLesson.get(lid).push(item);
+            } else if (item.beforeDuration !== item.afterDuration) {
+                if (!reblockedByLesson.has(lid)) reblockedByLesson.set(lid, []);
+                reblockedByLesson.get(lid).push(item);
+            }
+        }
+
+        const templateLesson = bucketItems.find(item => item.kind === 'split-root')?.lesson
+            || bucketItems.find(item => item.lesson)?.lesson
+            || null;
+
+        // Track multi-card lessons that need cards detached (unplaced + count decremented).
+        const detachByLesson = new Map();
+        const queueDetach = (lesson, card, entryIndex) => {
+            const lid = String(lesson.id);
+            if (!detachByLesson.has(lid)) {
+                detachByLesson.set(lid, { lesson, cards: [], entryIndex });
+            }
+            detachByLesson.get(lid).cards.push(card);
+        };
+
+        const handledRemovedLessons = new Set();
+
+        for (const item of bucketItems) {
+            if (item.kind === 'removed') {
+                const lid = String(item.lesson.id);
+                const totalCards = lessonCardCounts.get(lid) || 1;
+                const removedItems = removedByLesson.get(lid) || [];
+                const otherTouched = bucketItems.some(other => other.lesson && String(other.lesson.id) === lid && other.kind !== 'removed');
+                if (removedItems.length >= totalCards && !otherTouched) {
+                    if (!handledRemovedLessons.has(lid)) {
+                        handledRemovedLessons.add(lid);
+                        operations.push({
+                            entryIndex: item.entryIndex,
+                            kind: 'remove-lesson',
+                            lessonId: lid,
+                            cardIds: removedItems.map(r => String(r.card.id)),
+                            lessonPatch: {
+                                before: {
+                                    teacherids: cleanIdList(item.lesson.teacherids),
+                                    groupids: cleanIdList(item.lesson.groupids),
+                                    metaclassroomidss: cloneSlots(item.lesson.metaclassroomidss),
+                                    durationperiods: Number(item.lesson.durationperiods || item.beforeDuration),
+                                    count: totalCards,
+                                },
+                                after: null,
+                            },
+                            cardPatches: removedItems.map(r => ({
+                                cardId: String(r.card.id),
+                                before: {
+                                    period: String(r.card.period ?? ''),
+                                    days: String(r.card.days ?? ''),
+                                    classroomids: stringListPreserveEmpty(r.card.classroomids),
+                                },
+                                after: null,
+                            })),
+                            confidence: 'high',
+                            notes: `Aula removida na junção de blocos (${item.beforeDuration}p).`,
+                            missing: [],
+                        });
+                    }
+                } else {
+                    queueDetach(item.lesson, item.card, item.entryIndex);
+                }
+                emittedEntryCount += 1;
+                continue;
+            }
+
+            if (item.kind === 'split-child') {
+                const childTeachers = item.targetTeacherIds.length > 0
+                    ? item.targetTeacherIds
+                    : cleanIdList(templateLesson?.teacherids);
+                const addLesson = buildAddLessonPayload({
+                    subjectId: item.subject.id,
+                    classId: item.classRow.id,
+                    groupId: item.groupRow.id,
+                    teacherIds: childTeachers,
+                    durationperiods: item.afterDuration,
+                    targetRoomIds: item.targetClassroomIds,
+                    templateLesson,
+                });
+                operations.push({
+                    entryIndex: item.entryIndex,
+                    kind: 'add-lesson',
+                    lessonId: null,
+                    cardIds: [],
+                    addLesson,
+                    placeCard: {
+                        period: String(item.targetSlotInfo.period),
+                        days: String(item.targetSlotInfo.days),
+                        weeks: '1',
+                        classroomids: cleanIdList(item.targetClassroomIds),
+                    },
+                    confidence: 'high',
+                    notes: `Novo bloco criado na quebra (${item.afterDuration}p em ${item.targetSlotInfo.day} P${item.targetSlotInfo.period}).`,
+                    missing: [],
+                });
+                emittedEntryCount += 1;
+                continue;
+            }
+
+            // modified or split-root
+            const lid = String(item.lesson.id);
+            const totalCards = lessonCardCounts.get(lid) || 1;
+            const durationChanged = item.beforeDuration !== item.afterDuration;
+            const sameLessonReblocks = reblockedByLesson.get(lid) || [];
+            const canUpdateLessonDurationInPlace = !durationChanged
+                || totalCards === 1
+                || (sameLessonReblocks.length === totalCards
+                    && sameLessonReblocks.every(r => r.afterDuration === item.afterDuration));
+
+            if (durationChanged && !canUpdateLessonDurationInPlace) {
+                // Multi-card lesson with untouched siblings: detach this card and add a dedicated 1-card lesson.
+                queueDetach(item.lesson, item.card, item.entryIndex);
+                const addLesson = buildAddLessonPayload({
+                    subjectId: item.subject.id,
+                    classId: item.classRow.id,
+                    groupId: item.groupRow.id,
+                    teacherIds: item.targetTeacherIds,
+                    durationperiods: item.afterDuration,
+                    targetRoomIds: item.targetClassroomIds,
+                    templateLesson: item.lesson,
+                });
+                operations.push({
+                    entryIndex: item.entryIndex,
+                    kind: 'add-lesson',
+                    lessonId: null,
+                    cardIds: [],
+                    addLesson,
+                    placeCard: {
+                        period: item.hasTimeChange ? String(item.targetSlotInfo.period) : String(item.card.period ?? ''),
+                        days: item.hasTimeChange ? String(item.targetSlotInfo.days) : String(item.card.days ?? ''),
+                        weeks: String(item.card.weeks || '1'),
+                        classroomids: cleanIdList(item.targetClassroomIds),
+                    },
+                    confidence: 'high',
+                    notes: `Bloco destacado de aula multi-cartão (${item.beforeDuration}p → ${item.afterDuration}p).`,
+                    missing: [],
+                });
+                emittedEntryCount += 1;
+                continue;
+            }
+
+            const lessonPatch = buildLessonPatch(
+                item.lesson,
+                item.targetTeacherIds,
+                item.targetClassroomIds,
+                item.originalCardRoomIds,
+                durationChanged ? item.afterDuration : null,
+            );
+            const chain = item.chainCards && item.chainCards.length > 0 ? item.chainCards : [item.card];
+            const unitDuration = Number(item.lesson.durationperiods || 1);
+            const targetStartIdx = periodIndex.indexOf.get(String(item.targetSlotInfo.period));
+            const cardPatches = chain.map((chainCard, chainIndex) => {
+                const chainOriginalRooms = stringListPreserveEmpty(chainCard.classroomids);
+                const chainTargetRooms = item.hasClassroomChange
+                    ? applyClassroomChangesToCard(chainOriginalRooms, item.classroomDeltas || [])
+                    : chainOriginalRooms;
+                const mappedPeriod = item.hasTimeChange
+                    ? (chain.length > 1 && targetStartIdx !== undefined
+                        ? (periodIndex.ordered[targetStartIdx + (chainIndex * unitDuration)] ?? String(item.targetSlotInfo.period))
+                        : String(item.targetSlotInfo.period))
+                    : String(chainCard.period ?? '');
+                return {
+                    cardId: String(chainCard.id),
+                    before: {
+                        period: String(chainCard.period ?? ''),
+                        days: String(chainCard.days ?? ''),
+                        classroomids: chainOriginalRooms,
+                    },
+                    after: {
+                        period: mappedPeriod,
+                        days: item.hasTimeChange ? String(item.targetSlotInfo.days) : String(chainCard.days ?? ''),
+                        classroomids: stringListPreserveEmpty(chainTargetRooms),
+                    },
+                };
+            });
+            const notes = [];
+            if (durationChanged) {
+                notes.push(`Duração do bloco alterada de ${item.beforeDuration}p para ${item.afterDuration}p.`);
+            } else if (chain.length > 1) {
+                notes.push(`Cadeia de ${chain.length} cartões consecutivos (${unitDuration}p × ${chain.length} = ${item.beforeDuration}p).`);
+            } else if (item.originalSlotInfo.durationperiods > 1 && item.originalSlotInfo.period === item.targetSlotInfo.period) {
+                notes.push(`Aula de ${item.originalSlotInfo.durationperiods} períodos no slot original.`);
+            }
+            if (item.originalSlotInfo.period !== item.targetSlotInfo.period || item.originalSlotInfo.days !== item.targetSlotInfo.days) {
+                notes.push(`Horário alterado de ${item.originalSlotInfo.day} (${item.originalSlotInfo.period}) para ${item.targetSlotInfo.day} (${item.targetSlotInfo.period}).`);
+            }
+
+            operations.push({
+                entryIndex: item.entryIndex,
+                kind: 'modified',
+                lessonId: lid,
+                cardIds: chain.map(c => String(c.id)),
+                lessonPatch,
+                cardPatches,
+                confidence: 'high',
+                notes: notes.join(' '),
+                missing: [],
+            });
+            emittedEntryCount += 1;
+        }
+
+        // Emit detach-card operations for any multi-card lessons that had partial removals/detaches.
+        for (const [lid, info] of detachByLesson.entries()) {
+            const totalCards = lessonCardCounts.get(lid) || 1;
+            const nextCount = totalCards - info.cards.length;
+            operations.push({
+                entryIndex: info.entryIndex,
+                kind: 'detach-card',
+                lessonId: lid,
+                cardIds: info.cards.map(c => String(c.id)),
+                unplaceCardIds: info.cards.map(c => String(c.id)),
+                lessonPatch: {
+                    before: {
+                        teacherids: cleanIdList(info.lesson.teacherids),
+                        groupids: cleanIdList(info.lesson.groupids),
+                        metaclassroomidss: cloneSlots(info.lesson.metaclassroomidss),
+                        count: totalCards,
+                    },
+                    after: {
+                        teacherids: cleanIdList(info.lesson.teacherids),
+                        groupids: cleanIdList(info.lesson.groupids),
+                        metaclassroomidss: cloneSlots(info.lesson.metaclassroomidss),
+                        count: nextCount,
+                    },
+                },
+                cardPatches: info.cards.map(c => ({
+                    cardId: String(c.id),
+                    before: {
+                        period: String(c.period ?? ''),
+                        days: String(c.days ?? ''),
+                        classroomids: stringListPreserveEmpty(c.classroomids),
+                    },
+                    after: {
+                        period: '',
+                        days: '',
+                        weeks: '',
+                    },
+                })),
+                confidence: 'high',
+                notes: `Destacados ${info.cards.length} cartão(ões) da aula ${lid} (count ${totalCards} → ${nextCount}).`,
+                missing: [],
+            });
+        }
+    }
+
     const warnings = detectCollisions(operations, lessons, cards);
     const lowConfidence = operations.some(operation => operation.confidence === 'low' || toArray(operation.missing).length > 0);
-    const canExecute = blockers.length === 0 && !lowConfidence && operations.length === entries.length && (entries.length > 0);
+    const canExecute = blockers.length === 0 && !lowConfidence && emittedEntryCount === entries.length && entries.length > 0;
     const summary = {
         entries: entries.length,
         totalEntries: entries.length,
@@ -1181,8 +1744,10 @@ export function resolveProposal(normalized = {}, tables = {}) {
         blockersCount: blockers.length,
         warnings: warnings.length,
         warningsCount: warnings.length,
-        lessonsToUpdate: operations.length,
-        cardsToUpdate: operations.length,
+        lessonsToUpdate: operations.filter(op => op.kind === 'modified' || op.kind === 'detach-card').length,
+        lessonsToAdd: operations.filter(op => op.kind === 'add-lesson').length,
+        lessonsToRemove: operations.filter(op => op.kind === 'remove-lesson').length,
+        cardsToUpdate: operations.filter(op => op.kind === 'modified' || op.kind === 'add-lesson').length,
     };
 
     return {
