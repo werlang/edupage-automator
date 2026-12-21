@@ -660,6 +660,8 @@ test('executes 4p -> 2p + 2p block split (update durationperiods + add lesson + 
     assert.equal(addedCard.period, '13');
     assert.equal(addedCard.days, '00010');
     assert.deepEqual(addedCard.classroomids, ['*r1']);
+    const addEntry = result.log.find(e => e.table === 'lessons' && e.op === 'add');
+    assert.deepEqual(addEntry.ids, [addedLesson.id]);
 });
 
 test('executes 3p + 2p -> 5p block merge (update durationperiods + remove-lesson) and verifies', async () => {

@@ -990,7 +990,8 @@ export async function executeProposalOperations({
             };
         }
         onChunkSuccess();
-        log.push({ stage: 'write', table: 'lessons', op: 'add', count: addRows.length, ok: true });
+        // Record the created IDs so a later failure still shows which lessons exist.
+        log.push({ stage: 'write', table: 'lessons', op: 'add', count: addRows.length, ids: createdIds, ok: true });
 
         // Fetch fresh cards to find auto-created unplaced cards for each new lesson.
         let postAddCardsJson;
