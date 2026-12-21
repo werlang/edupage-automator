@@ -29,8 +29,13 @@ export function isEduPageEditor(url) {
   return editorUrl(url) !== null;
 }
 
-/** Check the descriptor against the tables and operation shapes the panel uses. */
-function validateDescriptor(desc) {
+/**
+ * Check the descriptor against the tables and operation shapes the panel uses.
+ * Exported so test simulators reject exactly what the extension rejects.
+ * @param {object} desc request descriptor sent to the editor
+ * @throws {Error} when the operation is outside the panel's scope
+ */
+export function validateDescriptor(desc) {
   if (typeof desc?.op !== 'string') {
     throw new Error('Operação fora do escopo do painel do EduPage.');
   }

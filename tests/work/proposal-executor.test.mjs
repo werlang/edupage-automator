@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { buildFinalReceipt, executeProposalOperations } from '../../src/proposal/executor.mjs';
+import { validateDescriptor } from '../../extension/edupage-bridge.mjs';
 
 const POOL_TOKENS = new Set(['*subject', '*teacher', '*normal']);
 
@@ -103,6 +104,8 @@ function createSimulator(initialDb = makeDb(), hooks = {}) {
 
     const send = async (desc) => {
         calls.push(structuredClone(desc));
+        // Reject what the Chrome extension bridge rejects, before any hook or table logic.
+        validateDescriptor(desc);
         if (hooks.before) {
             const response = await hooks.before(desc, db, calls);
             if (response) return response;
