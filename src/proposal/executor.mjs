@@ -998,6 +998,8 @@ export async function executeProposalOperations({
             postAddCardsJson = await callSend(send, {
                 op: 'fetch',
                 needed_part: { cards: CARD_FIELDS },
+                // The extension bridge rejects any fetch without needed_combos.
+                needed_combos: {},
             });
         } catch (error) {
             return {
