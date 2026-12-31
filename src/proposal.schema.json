@@ -42,6 +42,7 @@
         "subject": { "type": "string" },
         "subjectCode": { "type": ["string", "null"] },
         "class": { "type": "string" },
+        "classes": { "$ref": "#/definitions/names", "description": "Individual class names when a lesson is shared by multiple classes." },
         "group": { "type": ["string", "null"], "description": "Group of the ORIGINAL card, e.g. 'Grupo 1'." },
         "original": {
           "type": ["object", "null"],

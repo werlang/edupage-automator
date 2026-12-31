@@ -410,3 +410,26 @@ test('still refuses coordinator-approved grouped split (Grupo 1 / Grupo 2)', () 
     assert.equal(result.canNormalize, false);
     assert.ok(result.blockers.some(blocker => blocker.code === 'UNSUPPORTED_CHANGE_IN_V1'));
 });
+
+test('normalizes shared-class modified card preserving display class string and classes array', () => {
+    const sharedClasses = [className, otherClass];
+    const result = normalizeTrocaAulaProposal(makeApiProposal([
+        makeCard({
+            className: sharedClasses,
+            classroom: [classroomA, classroomB],
+            originalState: {
+                className: sharedClasses,
+                classroom: [classroomA],
+            },
+        }),
+    ]));
+
+    assert.equal(result.canNormalize, true);
+    assert.deepEqual(result.blockers, []);
+    assert.equal(result.entries.length, 1);
+    assert.equal(result.entries[0].class, 'TUR-1A, TUR-2B');
+    assert.deepEqual(result.entries[0].classes, ['TUR-1A', 'TUR-2B']);
+    assert.deepEqual(result.entries[0].changes, [
+        { type: 'classroom', removed: [], added: ['Sala 2'] },
+    ]);
+});

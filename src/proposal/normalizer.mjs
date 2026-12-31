@@ -588,7 +588,8 @@ export function normalizeTrocaAulaProposal(apiProposal = {}) {
         const subjectCode = card.subjectCode
             ?? (subjectValue && typeof subjectValue === 'object' ? (subjectValue.short || null) : null);
         const classValue = card.className ?? card.class ?? originalState?.className ?? originalState?.class ?? '';
-        const classLabel = entityLabels(classValue).join(', ');
+        const classLabels = entityLabels(classValue);
+        const classLabel = classLabels.join(', ');
         const originalGroup = normalizeGroupValue(originalValue(originalState, card, 'group'));
 
         const baseEntry = {
@@ -598,6 +599,7 @@ export function normalizeTrocaAulaProposal(apiProposal = {}) {
             subject,
             subjectCode: subjectCode ?? null,
             class: classLabel,
+            ...(classLabels.length > 1 ? { classes: classLabels } : {}),
             group: originalGroup,
             original: buildOriginal(originalState, card),
             changes: [],

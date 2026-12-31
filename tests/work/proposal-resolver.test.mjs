@@ -977,3 +977,202 @@ test('matches consecutive 2p + 2p cards of the same lesson as a 4p merged TrocaA
     assert.equal(op.cardPatches[1].after.period, '15');
     assert.equal(op.cardPatches[1].after.days, '00010');
 });
+
+test('resolves shared-class lesson from classes array and from comma-separated class string', () => {
+    const tables = makeTables();
+    tables.lessons.push({
+        id: '*l_shared',
+        subjectid: '*s3',
+        teacherids: ['*t1'],
+        classids: ['*c1', '*c2'],
+        groupids: ['*g1', '*g3'],
+        count: 1,
+        durationperiods: 1,
+        metaclassroomidss: [['*r1']],
+        classroomidss: ['*r1'],
+    });
+    tables.cards.push({
+        id: '*k_shared',
+        lessonid: '*l_shared',
+        period: '14',
+        days: '00010',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const fromArray = resolveProposal(makeNormalized([
+        makeEntry({
+            subject: 'DEM3 - Laboratório',
+            subjectCode: 'DEM3',
+            class: 'DEM-2AN, DEM-1AM',
+            classes: ['DEM-2AN', 'DEM-1AM'],
+            original: {
+                slot: { day: 'QUI', start: '19:45', end: '20:30' },
+                professors: ['Docente A'],
+                classrooms: ['Lab 1'],
+            },
+            changes: [{ type: 'classroom', removed: [], added: ['Sala 204'] }],
+        }),
+    ]), tables);
+
+    assert.equal(fromArray.canExecute, true);
+    assert.deepEqual(fromArray.blockers, []);
+    assert.equal(fromArray.operations.length, 1);
+    assert.equal(fromArray.operations[0].lessonId, '*l_shared');
+    assert.deepEqual(fromArray.operations[0].cardPatches[0].after.classroomids, ['*r1', '*r2']);
+    assert.deepEqual(fromArray.operations[0].lessonPatch.after.metaclassroomidss, [['*r1'], ['*r2']]);
+
+    const fromCommaString = resolveProposal(makeNormalized([
+        makeEntry({
+            subject: 'DEM3 - Laboratório',
+            subjectCode: 'DEM3',
+            class: 'DEM-1AM, DEM-2AN',
+            original: {
+                slot: { day: 'QUI', start: '19:45', end: '20:30' },
+                professors: ['Docente A'],
+                classrooms: ['Lab 1'],
+            },
+            changes: [{ type: 'classroom', removed: ['Lab 1'], added: ['Sala 205'] }],
+        }),
+    ]), tables);
+
+    assert.equal(fromCommaString.canExecute, true);
+    assert.deepEqual(fromCommaString.blockers, []);
+    assert.equal(fromCommaString.operations[0].lessonId, '*l_shared');
+    assert.deepEqual(fromCommaString.operations[0].cardPatches[0].after.classroomids, ['*r3']);
+});
+
+test('does not match a shared-class lesson for a single-class entry and blocks missing class in shared entry', () => {
+    const tables = makeTables();
+    tables.lessons.push({
+        id: '*l_shared',
+        subjectid: '*s3',
+        teacherids: ['*t1'],
+        classids: ['*c1', '*c2'],
+        groupids: ['*g1', '*g3'],
+        count: 1,
+        durationperiods: 1,
+        metaclassroomidss: [['*r1']],
+        classroomidss: ['*r1'],
+    });
+    tables.cards.push({
+        id: '*k_shared',
+        lessonid: '*l_shared',
+        period: '14',
+        days: '00010',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const singleClass = resolveProposal(makeNormalized([
+        makeEntry({
+            subject: 'DEM3 - Laboratório',
+            subjectCode: 'DEM3',
+            class: 'DEM-2AN',
+            original: {
+                slot: { day: 'QUI', start: '19:45', end: '20:30' },
+                professors: ['Docente A'],
+                classrooms: ['Lab 1'],
+            },
+            changes: [{ type: 'classroom', removed: ['Lab 1'], added: ['Sala 205'] }],
+        }),
+    ]), tables);
+
+    assert.equal(singleClass.canExecute, false);
+    assert.ok(singleClass.blockers.some(b => b.code === 'MISSING_ENTITY' && b.entityType === 'lesson'));
+
+    const missingSecondClass = resolveProposal(makeNormalized([
+        makeEntry({
+            subject: 'DEM3 - Laboratório',
+            subjectCode: 'DEM3',
+            class: 'DEM-2AN, TURMA-INEXISTENTE',
+            classes: ['DEM-2AN', 'TURMA-INEXISTENTE'],
+            original: {
+                slot: { day: 'QUI', start: '19:45', end: '20:30' },
+                professors: ['Docente A'],
+                classrooms: ['Lab 1'],
+            },
+            changes: [{ type: 'classroom', removed: ['Lab 1'], added: ['Sala 205'] }],
+        }),
+    ]), tables);
+
+    assert.equal(missingSecondClass.canExecute, false);
+    assert.ok(missingSecondClass.blockers.some(
+        b => b.code === 'MISSING_ENTITY' && b.entityType === 'class' && b.message.includes('TURMA-INEXISTENTE'),
+    ));
+});
+
+test('emits all classids and groupids when splitting a shared-class lesson', () => {
+    const tables = makeTables();
+    tables.lessons.push({
+        id: '*l_shared',
+        subjectid: '*s3',
+        teacherids: ['*t1'],
+        classids: ['*c1', '*c2'],
+        groupids: ['*g1', '*g3'],
+        count: 1,
+        durationperiods: 2,
+        metaclassroomidss: [['*r1']],
+        classroomidss: ['*r1'],
+    });
+    tables.cards.push({
+        id: '*k_shared',
+        lessonid: '*l_shared',
+        period: '13',
+        days: '00100',
+        weeks: '1',
+        classroomids: ['*r1'],
+        locked: false,
+    });
+
+    const normalized = {
+        source: 'trocaaula-api',
+        reviewFlow: 'coordinator_bypass',
+        canNormalize: true,
+        blockers: [],
+        entries: [
+            makeEntry({
+                kind: 'split-root',
+                subject: 'DEM3 - Laboratório',
+                subjectCode: 'DEM3',
+                class: 'DEM-2AN, DEM-1AM',
+                classes: ['DEM-2AN', 'DEM-1AM'],
+                original: {
+                    slot: { day: 'QUA', start: '19:00', end: '20:30' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{
+                    type: 'time',
+                    from: { day: 'QUA', start: '19:00', end: '20:30' },
+                    to: { day: 'QUA', start: '19:00', end: '19:45' },
+                }],
+            }),
+            {
+                kind: 'split-child',
+                subject: 'DEM3 - Laboratório',
+                subjectCode: 'DEM3',
+                class: 'DEM-2AN, DEM-1AM',
+                classes: ['DEM-2AN', 'DEM-1AM'],
+                group: null,
+                original: null,
+                target: {
+                    slot: { day: 'QUI', start: '19:00', end: '19:45' },
+                    professors: ['Docente A'],
+                    classrooms: ['Lab 1'],
+                },
+                changes: [{ type: 'time-add', to: { day: 'QUI', start: '19:00', end: '19:45' } }],
+            },
+        ],
+    };
+
+    const result = resolveProposal(normalized, tables);
+    assert.equal(result.canExecute, true);
+    assert.deepEqual(result.blockers, []);
+    const addOp = result.operations.find(op => op.kind === 'add-lesson');
+    assert.ok(addOp);
+    assert.deepEqual(addOp.addLesson.classids, ['*c1', '*c2']);
+    assert.deepEqual(addOp.addLesson.groupids, ['*g1', '*g3']);
+});

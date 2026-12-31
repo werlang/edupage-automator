@@ -414,6 +414,54 @@ function resolveClass(classLabel, classes, blockers, entryIndex) {
 }
 
 /**
+ * Resolves one or more classes for a normalized entry, supporting shared-class
+ * lessons via `entry.classes` or comma-separated `entry.class` labels.
+ *
+ * @param {{ class?: string, classes?: string[] }} entry Normalized entry.
+ * @param {Record<string, unknown>[]} classes Fresh classes table.
+ * @param {object[]} blockers Blocker accumulator.
+ * @param {number} entryIndex Entry index.
+ * @returns {Record<string, unknown>[]|null} Matched class rows or null when any class fails to resolve.
+ */
+function resolveClasses(entry, classes, blockers, entryIndex) {
+    let labels = [];
+    if (Array.isArray(entry?.classes) && entry.classes.length > 0) {
+        labels = entry.classes
+            .map(label => (label === undefined || label === null ? '' : String(label).trim()))
+            .filter(Boolean);
+    } else if (typeof entry?.class === 'string' && entry.class.trim() !== '') {
+        const rawLabel = entry.class.trim();
+        const exactMatch = classes.some(row => rowMatchesLabel(row, rawLabel));
+        labels = !exactMatch && rawLabel.includes(',')
+            ? rawLabel.split(',').map(part => part.trim()).filter(Boolean)
+            : [rawLabel];
+    }
+
+    if (labels.length === 0) {
+        resolveClass(entry?.class ?? '', classes, blockers, entryIndex);
+        return null;
+    }
+
+    const resolved = [];
+    const seenIds = new Set();
+    let allResolved = true;
+    for (const label of labels) {
+        const row = resolveClass(label, classes, blockers, entryIndex);
+        if (!row) {
+            allResolved = false;
+            continue;
+        }
+        const id = String(row.id);
+        if (!seenIds.has(id)) {
+            seenIds.add(id);
+            resolved.push(row);
+        }
+    }
+
+    return allResolved && resolved.length > 0 ? resolved : null;
+}
+
+/**
  * Resolves the original card group restricted to the class's own groups/divisions.
  *
  * @param {string|null} groupLabel Original group label (null for entire class).
@@ -836,7 +884,9 @@ function buildLessonPatch(lesson, targetTeacherIds, targetRoomIds, originalCardR
 function buildAddLessonPayload({
     subjectId,
     classId,
+    classIds,
     groupId,
+    groupIds,
     teacherIds,
     durationperiods,
     targetRoomIds,
@@ -850,8 +900,8 @@ function buildAddLessonPayload({
             : [['*subject']]);
     return {
         subjectid: String(subjectId),
-        classids: [String(classId)],
-        groupids: [String(groupId)],
+        classids: cleanIdList(classIds ?? [classId]),
+        groupids: cleanIdList(groupIds ?? [groupId]),
         teacherids: cleanIdList(teacherIds),
         count: 1,
         durationperiods: Number(durationperiods),
@@ -1129,13 +1179,15 @@ export function resolveProposal(normalized = {}, tables = {}) {
         const blockerCountBeforeEntry = blockers.length;
 
         const subject = resolveSubject(entry, subjects, blockers, entryIndex);
-        const classRow = resolveClass(entry.class, classes, blockers, entryIndex);
-        const groupRow = classRow
-            ? resolveGroup(entry.group ?? null, classRow, groups, divisions, blockers, entryIndex)
+        const classRows = resolveClasses(entry, classes, blockers, entryIndex);
+        const groupRows = classRows
+            ? classRows.map(classRow => resolveGroup(entry.group ?? null, classRow, groups, divisions, blockers, entryIndex))
             : null;
-        if (!subject || !classRow || !groupRow) return;
+        if (!subject || !classRows || !groupRows || groupRows.some(row => !row)) return;
 
-        const bucketKey = `${subject.id}::${classRow.id}::${groupRow.id}`;
+        const classIdsSorted = [...classRows.map(row => String(row.id))].sort();
+        const groupIdsSorted = [...groupRows.map(row => String(row.id))].sort();
+        const bucketKey = `${subject.id}::${classIdsSorted.join(',')}::${groupIdsSorted.join(',')}`;
 
         // split-child has no original card in EduPage; resolve only its target slot, teachers and rooms.
         if (kind === 'split-child') {
@@ -1167,8 +1219,8 @@ export function resolveProposal(normalized = {}, tables = {}) {
                 kind,
                 bucketKey,
                 subject,
-                classRow,
-                groupRow,
+                classRows,
+                groupRows,
                 beforeDuration: 0,
                 afterDuration: targetSlotInfo.durationperiods,
                 targetSlotInfo,
@@ -1244,10 +1296,12 @@ export function resolveProposal(normalized = {}, tables = {}) {
 
         if (blockers.length > blockerCountBeforeEntry) return;
 
+        const expectedClassIds = classRows.map(row => String(row.id));
+        const expectedGroupIds = groupRows.map(row => String(row.id));
         const lessonsForGroup = lessons.filter((lesson) => {
             if (String(lesson.subjectid) !== String(subject.id)) return false;
-            if (!cleanIdList(lesson.classids).includes(String(classRow.id))) return false;
-            if (!cleanIdList(lesson.groupids).includes(String(groupRow.id))) return false;
+            if (!sameIdSet(lesson.classids, expectedClassIds)) return false;
+            if (!sameIdSet(lesson.groupids, expectedGroupIds)) return false;
             return true;
         });
 
@@ -1417,8 +1471,8 @@ export function resolveProposal(normalized = {}, tables = {}) {
             kind,
             bucketKey,
             subject,
-            classRow,
-            groupRow,
+            classRows,
+            groupRows,
             lesson,
             card,
             chainCards,
@@ -1558,8 +1612,8 @@ export function resolveProposal(normalized = {}, tables = {}) {
                     : cleanIdList(templateLesson?.teacherids);
                 const addLesson = buildAddLessonPayload({
                     subjectId: item.subject.id,
-                    classId: item.classRow.id,
-                    groupId: item.groupRow.id,
+                    classIds: item.classRows.map(row => row.id),
+                    groupIds: item.groupRows.map(row => row.id),
                     teacherIds: childTeachers,
                     durationperiods: item.afterDuration,
                     targetRoomIds: item.targetClassroomIds,
@@ -1600,8 +1654,8 @@ export function resolveProposal(normalized = {}, tables = {}) {
                 queueDetach(item.lesson, item.card, item.entryIndex);
                 const addLesson = buildAddLessonPayload({
                     subjectId: item.subject.id,
-                    classId: item.classRow.id,
-                    groupId: item.groupRow.id,
+                    classIds: item.classRows.map(row => row.id),
+                    groupIds: item.groupRows.map(row => row.id),
                     teacherIds: item.targetTeacherIds,
                     durationperiods: item.afterDuration,
                     targetRoomIds: item.targetClassroomIds,
